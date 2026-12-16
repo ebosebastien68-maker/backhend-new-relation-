@@ -16,7 +16,6 @@ import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import { createServer } from 'http'
 import routes from './src/routes'
-import { initChatSocket } from './src/config/socket'
 
 const app  = express()
 const PORT = process.env.PORT || 3000
@@ -165,11 +164,10 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 })
 
 // =====================================================
-// DÉMARRAGE — HTTP + SOCKET.IO (MESSAGERIE TEMPS RÉEL)
+// DÉMARRAGE — HTTP
 // =====================================================
 
 const httpServer = createServer(app)
-const io         = initChatSocket(httpServer, allowedOrigins)
 
 httpServer.listen(PORT, () => {
   console.log('')
@@ -189,15 +187,13 @@ httpServer.listen(PORT, () => {
 function gracefulShutdown(signal: string): void {
   console.log(`⚠️  ${signal} reçu — arrêt gracieux en cours...`)
 
-  io.close(() => {
-    httpServer.close((err) => {
-      if (err) {
-        console.error('Erreur lors de la fermeture du serveur HTTP :', err)
-        process.exit(1)
-      }
-      console.log('✅ Serveur arrêté proprement.')
-      process.exit(0)
-    })
+  httpServer.close((err) => {
+    if (err) {
+      console.error('Erreur lors de la fermeture du serveur HTTP :', err)
+      process.exit(1)
+    }
+    console.log('✅ Serveur arrêté proprement.')
+    process.exit(0)
   })
 
   setTimeout(() => {
