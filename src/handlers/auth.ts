@@ -1,6 +1,6 @@
 // =====================================================
 // HANDLER AUTHENTIFICATION — src/handlers/auth.ts
-// Actions : register, verify_otp, resend_otp, login, forgot_password, reset_password
+// Actions : register, resend_confirmation, login, forgot_password
 // =====================================================
 
 import { Request, Response } from 'express'
@@ -17,20 +17,14 @@ export async function handleAuth(req: Request, res: Response): Promise<void> {
     case 'register':
       await registerUser(req, res)
       return
-    case 'verify_otp':
-      await verifyOtpCode(req, res)
-      return
-    case 'resend_otp':
-      await resendOtpCode(req, res)
+    case 'resend_confirmation':
+      await resendConfirmationEmail(req, res)
       return
     case 'login':
       await loginUser(req, res)
       return
     case 'forgot_password':
       await forgotPassword(req, res)
-      return
-    case 'reset_password':
-      await resetPasswordWithOtp(req, res)
       return
     default:
       res.status(400).json({ error: 'Action authentification invalide.' })
@@ -44,6 +38,9 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   const accountType          = String(req.body?.account_type ?? 'private')
   const objectiveCategory    = String(req.body?.objective_category ?? '').trim()
   const objectiveDescription = String(req.body?.objective_description ?? '').trim()
+  const redirectTo           = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
+    ? req.body.redirect_to.trim()
+    : undefined
 
   if (!fullName || fullName.length < 2) {
     res.status(400).json({ error: 'Le nom complet est requis (2 caractères minimum).' })
@@ -82,6 +79,7 @@ async function registerUser(req: Request, res: Response): Promise<void> {
     email,
     password,
     options: {
+      emailRedirectTo: redirectTo,
       data: {
         full_name:             fullName,
         account_type:          accountType,
@@ -102,51 +100,17 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   }
 
   res.status(201).json({
-    message: 'Compte créé. Un code OTP de vérification a été envoyé à votre email.',
+    message: 'Un email de confirmation a été envoyé à votre adresse. Cliquez sur le lien reçu puis connectez-vous.',
     user_id: data.user?.id ?? null,
     email,
   })
 }
 
-async function verifyOtpCode(req: Request, res: Response): Promise<void> {
-  const email = String(req.body?.email ?? '').trim().toLowerCase()
-  const token = String(req.body?.token ?? '').trim()
-
-  if (!EMAIL_REGEX.test(email) || !token) {
-    res.status(400).json({ error: 'Email et code OTP requis.' })
-    return
-  }
-
-  const supabase = createAnonClient()
-
-  const { data, error } = await supabase.auth.verifyOtp({
-    email,
-    token,
-    type: 'signup',
-  })
-
-  if (error || !data.session || !data.user) {
-    res.status(400).json({ error: 'Code OTP invalide ou expiré.' })
-    return
-  }
-
-  const { data: profile } = await supabaseAdmin
-    .from('profiles')
-    .select('*')
-    .eq('id', data.user.id)
-    .single()
-
-  res.status(200).json({
-    message: 'Email vérifié avec succès.',
-    access_token: data.session.access_token,
-    refresh_token: data.session.refresh_token,
-    user: data.user,
-    profile: profile ?? null,
-  })
-}
-
-async function resendOtpCode(req: Request, res: Response): Promise<void> {
-  const email = String(req.body?.email ?? '').trim().toLowerCase()
+async function resendConfirmationEmail(req: Request, res: Response): Promise<void> {
+  const email      = String(req.body?.email ?? '').trim().toLowerCase()
+  const redirectTo = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
+    ? req.body.redirect_to.trim()
+    : undefined
 
   if (!EMAIL_REGEX.test(email)) {
     res.status(400).json({ error: 'Adresse email invalide.' })
@@ -158,6 +122,7 @@ async function resendOtpCode(req: Request, res: Response): Promise<void> {
   const { error } = await supabase.auth.resend({
     type: 'signup',
     email,
+    options: redirectTo ? { emailRedirectTo: redirectTo } : undefined,
   })
 
   if (error) {
@@ -165,7 +130,7 @@ async function resendOtpCode(req: Request, res: Response): Promise<void> {
     return
   }
 
-  res.status(200).json({ message: 'Nouveau code OTP envoyé par email.' })
+  res.status(200).json({ message: 'Un nouvel email de confirmation a été envoyé.' })
 }
 
 async function loginUser(req: Request, res: Response): Promise<void> {
@@ -185,7 +150,7 @@ async function loginUser(req: Request, res: Response): Promise<void> {
   })
 
   if (error || !data.session || !data.user) {
-    res.status(401).json({ error: 'Identifiants incorrects ou email non vérifié.' })
+    res.status(401).json({ error: 'Identifiants incorrects ou email non confirmé.' })
     return
   }
 
@@ -204,7 +169,10 @@ async function loginUser(req: Request, res: Response): Promise<void> {
 }
 
 async function forgotPassword(req: Request, res: Response): Promise<void> {
-  const email = String(req.body?.email ?? '').trim().toLowerCase()
+  const email      = String(req.body?.email ?? '').trim().toLowerCase()
+  const redirectTo = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
+    ? req.body.redirect_to.trim()
+    : undefined
 
   if (!EMAIL_REGEX.test(email)) {
     res.status(400).json({ error: 'Adresse email invalide.' })
@@ -213,7 +181,10 @@ async function forgotPassword(req: Request, res: Response): Promise<void> {
 
   const supabase = createAnonClient()
 
-  const { error } = await supabase.auth.resetPasswordForEmail(email)
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    email,
+    redirectTo ? { redirectTo } : undefined
+  )
 
   if (error) {
     res.status(400).json({ error: error.message })
@@ -221,47 +192,6 @@ async function forgotPassword(req: Request, res: Response): Promise<void> {
   }
 
   res.status(200).json({
-    message: 'Si cette adresse existe, un code OTP de réinitialisation a été envoyé.',
+    message: 'Un email de réinitialisation du mot de passe a été envoyé à votre adresse.',
   })
-}
-
-async function resetPasswordWithOtp(req: Request, res: Response): Promise<void> {
-  const email       = String(req.body?.email ?? '').trim().toLowerCase()
-  const token       = String(req.body?.token ?? '').trim()
-  const newPassword = String(req.body?.new_password ?? '')
-
-  if (!EMAIL_REGEX.test(email) || !token) {
-    res.status(400).json({ error: 'Email et code OTP requis.' })
-    return
-  }
-
-  if (newPassword.length < 6) {
-    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 6 caractères.' })
-    return
-  }
-
-  const supabase = createAnonClient()
-
-  const { data, error } = await supabase.auth.verifyOtp({
-    email,
-    token,
-    type: 'recovery',
-  })
-
-  if (error || !data.user) {
-    res.status(400).json({ error: 'Code OTP invalide ou expiré.' })
-    return
-  }
-
-  const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(
-    data.user.id,
-    { password: newPassword }
-  )
-
-  if (updateError) {
-    res.status(500).json({ error: 'Impossible de mettre à jour le mot de passe.' })
-    return
-  }
-
-  res.status(200).json({ message: 'Mot de passe réinitialisé avec succès.' })
 }
