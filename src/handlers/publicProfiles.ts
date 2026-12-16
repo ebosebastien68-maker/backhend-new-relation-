@@ -1,15 +1,11 @@
 // =====================================================
-// HANDLER PROFILS PUBLICS + LIKES + COMMENTAIRES — src/handlers/publicProfiles.ts
-// Actions :
-// - list (public) : liste triée du numéro 1 au plus grand (display_number ASC)
-// - get_interactions (public) : liste des likers + commentaires avec statut is_verified
-// - toggle_like (auth requis) : liker / unliker un profil public
-// - add_comment (auth requis) : commenter un profil public
-// - delete_comment (auth requis) : supprimer son commentaire
+// HANDLER PROFILS PUBLICS + LIKES + COMMENTAIRES + SIGNALEMENT
+// src/handlers/publicProfiles.ts
 // =====================================================
 
 import { Request, Response } from 'express'
 import { supabaseAnon, supabaseAdmin, getClientForUser } from '../config/supabase'
+import { touchUserPresenceIfNeeded } from '../config/presence'
 
 const VALID_CATEGORIES = ['business', 'love', 'friendship'] as const
 
@@ -28,6 +24,7 @@ async function authenticateRequest(req: Request): Promise<{ userId: string; toke
   const { data, error } = await supabaseAdmin.auth.getUser(token)
   if (error || !data?.user) return null
 
+  await touchUserPresenceIfNeeded(data.user.id)
   return { userId: data.user.id, token }
 }
 
@@ -37,6 +34,12 @@ export async function handlePublicProfiles(req: Request, res: Response): Promise
   switch (action) {
     case 'list':
       await listOrderedPublicProfiles(req, res)
+      return
+    case 'get_by_slug':
+      await getPublicProfileBySlug(req, res)
+      return
+    case 'report':
+      await reportPublicProfile(req, res)
       return
     case 'get_interactions':
       await getProfileInteractions(req, res)
@@ -56,34 +59,40 @@ export async function handlePublicProfiles(req: Request, res: Response): Promise
 }
 
 async function listOrderedPublicProfiles(req: Request, res: Response): Promise<void> {
+  // Déconnecte automatiquement les utilisateurs inactifs depuis > 60s
+  await supabaseAdmin.rpc('refresh_offline_statuses').catch(() => {})
+
   const category = typeof req.body?.category === 'string'
     ? req.body.category
     : typeof req.query?.category === 'string'
       ? req.query.category
       : undefined
 
-  const limitRaw  = Number(req.body?.limit ?? req.query?.limit ?? 50)
+  const limitRaw  = Number(req.body?.limit ?? req.query?.limit ?? 100)
   const offsetRaw = Number(req.body?.offset ?? req.query?.offset ?? 0)
-  const limit     = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 50
+  const limit     = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 100
   const offset    = Number.isFinite(offsetRaw) ? Math.max(Math.trunc(offsetRaw), 0) : 0
 
   const authUser = await authenticateRequest(req)
 
-  // Lecture des profils publics + jointure sur profile_display_orders (sans exposer display_number au frontend)
   let query = supabaseAnon
     .from('profiles')
     .select(`
       id,
+      slug,
       full_name,
       account_type,
       objective_category,
       objective_description,
       is_verified,
+      is_online,
+      last_seen_at,
       avatar_url,
       created_at,
       profile_display_orders ( display_number )
     `)
     .eq('account_type', 'public')
+    .eq('is_hidden', false)
 
   if (category && (VALID_CATEGORIES as readonly string[]).includes(category)) {
     query = query.eq('objective_category', category)
@@ -97,7 +106,6 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     return
   }
 
-  // Tri strict du numéro 1 au plus grand (les profils sans numéro passent à la fin)
   const sorted = (rawProfiles ?? []).sort((a: any, b: any) => {
     const orderA = Array.isArray(a.profile_display_orders)
       ? a.profile_display_orders[0]?.display_number
@@ -113,11 +121,10 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
   })
 
-  const total     = sorted.length
-  const paginated = sorted.slice(offset, offset + limit)
+  const total      = sorted.length
+  const paginated  = sorted.slice(offset, offset + limit)
   const profileIds = paginated.map((p: any) => p.id)
 
-  // Récupération des compteurs de likes et commentaires
   let likesData: Array<{ profile_id: string; user_id: string }> = []
   let commentsData: Array<{ profile_id: string }> = []
 
@@ -151,11 +158,15 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     commentsCountMap[row.profile_id] = (commentsCountMap[row.profile_id] ?? 0) + 1
   }
 
-  // On retire profile_display_orders de la réponse envoyée au frontend
+  const nowMs = Date.now()
   const sanitizedProfiles = paginated.map((p: any) => {
     const { profile_display_orders: _hiddenOrder, ...rest } = p
+    const lastSeenMs = p.last_seen_at ? new Date(p.last_seen_at).getTime() : 0
+    const isActuallyOnline = Boolean(p.is_online && lastSeenMs > 0 && nowMs - lastSeenMs <= 60_000)
+
     return {
       ...rest,
+      is_online: isActuallyOnline,
       likes_count: likesCountMap[p.id] ?? 0,
       comments_count: commentsCountMap[p.id] ?? 0,
       liked_by_me: Boolean(likedByMeMap[p.id]),
@@ -167,6 +178,74 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     total,
     limit,
     offset,
+  })
+}
+
+async function getPublicProfileBySlug(req: Request, res: Response): Promise<void> {
+  const slug = String(req.body?.slug ?? req.query?.slug ?? '').trim().toLowerCase()
+  if (!slug) {
+    res.status(400).json({ error: 'slug requis.' })
+    return
+  }
+
+  const { data, error } = await supabaseAnon
+    .from('profiles')
+    .select('id, slug, full_name, account_type, objective_category, objective_description, is_verified, is_online, last_seen_at, avatar_url, created_at')
+    .eq('slug', slug)
+    .eq('account_type', 'public')
+    .eq('is_hidden', false)
+    .maybeSingle()
+
+  if (error || !data) {
+    res.status(404).json({ error: 'Profil introuvable.' })
+    return
+  }
+
+  res.status(200).json({ profile: data })
+}
+
+async function reportPublicProfile(req: Request, res: Response): Promise<void> {
+  const profileId = String(req.body?.profile_id ?? '').trim()
+  const reason    = String(req.body?.reason ?? 'Comportement inapproprié').trim().slice(0, 200)
+
+  if (!profileId) {
+    res.status(400).json({ error: 'profile_id requis.' })
+    return
+  }
+
+  const authUser = await authenticateRequest(req)
+  const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'anon')
+    .split(',')[0]
+    .trim()
+  const reporterKey = authUser ? `user:${authUser.userId}` : `ip:${ip}`
+
+  const { error } = await supabaseAdmin
+    .from('profile_reports')
+    .insert({
+      reported_profile_id: profileId,
+      reporter_id: authUser ? authUser.userId : null,
+      reporter_key: reporterKey,
+      reason,
+    })
+
+  if (error) {
+    if (error.code === '23505') {
+      res.status(200).json({ message: 'Vous avez déjà signalé ce profil.', already_reported: true })
+      return
+    }
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  const { data: updated } = await supabaseAdmin
+    .from('profiles')
+    .select('is_hidden, reports_count')
+    .eq('id', profileId)
+    .single()
+
+  res.status(201).json({
+    message: 'Signalement enregistré. Merci pour votre vigilance.',
+    hidden: Boolean(updated?.is_hidden),
   })
 }
 
