@@ -1,13 +1,7 @@
 // =====================================================
-// EBO BACKEND - POINT D'ENTRÉE (PRODUCTION)
-//
-// Ce fichier est GÉNÉRIQUE : pour ajouter une route, on crée un handler
-// dans src/handlers/ puis on le déclare dans src/routes.ts (avec son
-// éventuel limiteur de requêtes). server.ts n'a pas à être modifié.
+// SERVER.TS — DÉMARRAGE HTTP + SOCKET.IO
 // =====================================================
 
-// dotenv doit être chargé AVANT tout import qui lit process.env
-// (src/config/supabase.ts lève une erreur si une variable manque)
 import 'dotenv/config'
 
 import express, { Request, Response, NextFunction } from 'express'
@@ -16,20 +10,12 @@ import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import { createServer } from 'http'
 import routes from './src/routes'
+import { initChatSocket } from './src/config/socket'
 
 const app  = express()
 const PORT = process.env.PORT || 3000
 
-// =====================================================
-// TRUST PROXY — requis pour Render
-// Doit être déclaré avant tout middleware
-// =====================================================
-
 app.set('trust proxy', 1)
-
-// =====================================================
-// VÉRIFICATION DES VARIABLES D'ENVIRONNEMENT CRITIQUES
-// =====================================================
 
 const REQUIRED_ENV = [
   'NODE_ENV',
@@ -49,10 +35,6 @@ if (process.env.NODE_ENV !== 'production') {
   console.error('❌ NODE_ENV doit être "production". Arrêt du serveur.')
   process.exit(1)
 }
-
-// =====================================================
-// SÉCURITÉ — HEADERS HTTP (helmet)
-// =====================================================
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -79,13 +61,6 @@ app.use(helmet({
   xssFilter:         true,
 }))
 
-// =====================================================
-// CORS
-// ALLOWED_ORIGINS (Render) : origines séparées par des virgules,
-// ex: https://monsite.com,https://www.monsite.com
-// Vide = pas de restriction (utile pour une app mobile / les tests)
-// =====================================================
-
 const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? '')
   .split(',')
   .map(o => o.trim())
@@ -97,12 +72,6 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization'],
 }))
 
-// =====================================================
-// RATE LIMITING GLOBAL
-// Les limiteurs propres à une route (connexion, inscription, OTP...)
-// sont déclarés dans src/routes.ts, à côté de la route.
-// =====================================================
-
 app.use(rateLimit({
   windowMs:         15 * 60 * 1000,
   max:              200,
@@ -111,18 +80,8 @@ app.use(rateLimit({
   message: { error: 'Trop de requêtes, veuillez réessayer plus tard.' },
 }))
 
-// =====================================================
-// BODY PARSING
-// =====================================================
-
 app.use(express.json({ limit: '1mb' }))
 app.use(express.urlencoded({ limit: '1mb', extended: true }))
-
-// =====================================================
-// LOGGER
-// Ne jamais logger le body : il contient mots de passe et tokens.
-// Les identifiants dans les chemins sont remplacés par :id.
-// =====================================================
 
 app.use((req: Request, _res: Response, next: NextFunction) => {
   console.log(`[${new Date().toISOString()}] ${req.method} ${sanitizePath(req.path)}`)
@@ -140,34 +99,19 @@ function sanitizePath(path: string): string {
     .join('/')
 }
 
-// =====================================================
-// ROUTES (+ /health, déclaré dans src/routes.ts)
-// =====================================================
-
 app.use('/', routes)
-
-// =====================================================
-// 404
-// =====================================================
 
 app.use((_req: Request, res: Response) => {
   res.status(404).json({ error: 'Ressource introuvable.' })
 })
-
-// =====================================================
-// GESTIONNAIRE D'ERREURS GLOBAL
-// =====================================================
 
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   console.error(`[${new Date().toISOString()}] ERROR: ${err.message}`, err.stack)
   res.status(500).json({ error: 'Une erreur interne est survenue.' })
 })
 
-// =====================================================
-// DÉMARRAGE — HTTP
-// =====================================================
-
 const httpServer = createServer(app)
+const io         = initChatSocket(httpServer, allowedOrigins)
 
 httpServer.listen(PORT, () => {
   console.log('')
@@ -180,20 +124,18 @@ httpServer.listen(PORT, () => {
   console.log('')
 })
 
-// =====================================================
-// ARRÊT GRACIEUX
-// =====================================================
-
 function gracefulShutdown(signal: string): void {
   console.log(`⚠️  ${signal} reçu — arrêt gracieux en cours...`)
 
-  httpServer.close((err) => {
-    if (err) {
-      console.error('Erreur lors de la fermeture du serveur HTTP :', err)
-      process.exit(1)
-    }
-    console.log('✅ Serveur arrêté proprement.')
-    process.exit(0)
+  io.close(() => {
+    httpServer.close((err) => {
+      if (err) {
+        console.error('Erreur lors de la fermeture du serveur HTTP :', err)
+        process.exit(1)
+      }
+      console.log('✅ Serveur arrêté proprement.')
+      process.exit(0)
+    })
   })
 
   setTimeout(() => {
