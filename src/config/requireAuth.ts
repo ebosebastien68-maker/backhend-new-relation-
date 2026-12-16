@@ -1,16 +1,17 @@
 // =====================================================
 // MIDDLEWARE AUTH — src/config/requireAuth.ts
+// Vérifie JWT + met à jour la présence (<= 1 fois / 60s)
 // =====================================================
 
 import { Request, Response, NextFunction } from 'express'
 import { supabaseAdmin } from './supabase'
+import { touchUserPresenceIfNeeded } from './presence'
 
 export async function requireAuth(
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  // 1. Cherche dans les headers (Nouvelle méthode), sinon dans le body (Ancienne méthode)
   const authHeader = req.headers.authorization
   let token = req.body?.access_token
 
@@ -31,8 +32,8 @@ export async function requireAuth(
     return
   }
 
-  // Injecte le user_id vérifié dans le body pour tes routes
   req.body.user_id = data.user.id
+  await touchUserPresenceIfNeeded(data.user.id)
 
   next()
 }
