@@ -2,7 +2,7 @@
 import { Request, Response } from 'express'
 import { supabaseAdmin, getClientForUser } from '../config/supabase'
 import { touchUserPresenceIfNeeded } from '../config/presence'
-import { emitNewMessage, isUserOnline } from '../config/socket'
+import { emitMessageDeleted, emitNewMessage, isUserOnline } from '../config/socket'
 
 const SUPABASE_URL = process.env.SUPABASE_URL || ''
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || ''
@@ -390,7 +390,7 @@ async function deleteMessage(req: Request, res: Response): Promise<void> {
 
   const { data: conv } = await supabaseAdmin
     .from('conversations')
-    .select('created_at')
+    .select('created_at, participant_1, participant_2')
     .eq('id', deleted.conversation_id)
     .maybeSingle()
 
@@ -401,6 +401,12 @@ async function deleteMessage(req: Request, res: Response): Promise<void> {
       .update({ last_message_at: lastMessageAt })
       .eq('id', deleted.conversation_id)
   }
+
+  emitMessageDeleted(
+    deleted.conversation_id,
+    conv ? [conv.participant_1, conv.participant_2] : [auth.userId],
+    deleted.id
+  )
 
   res.status(200).json({ deleted_message_id: deleted.id, conversation_id: deleted.conversation_id })
 }
