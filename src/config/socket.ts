@@ -149,3 +149,6 @@ export function initSocket(httpServer: HttpServer): Server {
 
   return io
 }
+
+// Alias ajouté : server.ts importe initChatSocket. initSocket reste inchangé.
+export const initChatSocket = initSocket
