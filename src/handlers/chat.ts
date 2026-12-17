@@ -59,9 +59,9 @@ async function listConversations(req: Request, res: Response): Promise<void> {
   }
 
   const userClient = getClientForUser(auth.token)
-  const { data, error } = await userClient
+  const { data: convs, error } = await userClient
     .from('conversations')
-    .select('*')
+    .select('id, participant_1, participant_2, last_message_at, created_at')
     .or(`participant_1.eq.${auth.userId},participant_2.eq.${auth.userId}`)
     .order('last_message_at', { ascending: false })
 
@@ -70,12 +70,55 @@ async function listConversations(req: Request, res: Response): Promise<void> {
     return
   }
 
-  const conversations = (data ?? []).map((conv: any) => {
+  const rows = convs ?? []
+  if (rows.length === 0) {
+    res.status(200).json({ conversations: [] })
+    return
+  }
+
+  const otherUserIds = Array.from(
+    new Set(rows.map((c: any) => (c.participant_1 === auth.userId ? c.participant_2 : c.participant_1)))
+  )
+
+  const { data: profiles } = await supabaseAdmin
+    .from('profiles')
+    .select('id, full_name, avatar_url, is_verified')
+    .in('id', otherUserIds)
+
+  const profileMap = new Map<string, any>()
+  for (const p of profiles ?? []) {
+    profileMap.set(p.id, p)
+  }
+
+  const convIds = rows.map((c: any) => c.id)
+  const { data: allMessages } = await supabaseAdmin
+    .from('messages')
+    .select('id, conversation_id, sender_id, content, message_type, media_url, media_duration, created_at')
+    .in('conversation_id', convIds)
+    .order('created_at', { ascending: false })
+
+  const lastMsgMap = new Map<string, any>()
+  for (const m of allMessages ?? []) {
+    if (!lastMsgMap.has(m.conversation_id)) {
+      lastMsgMap.set(m.conversation_id, m)
+    }
+  }
+
+  const conversations = rows.map((conv: any) => {
     const otherUserId = conv.participant_1 === auth.userId ? conv.participant_2 : conv.participant_1
+    const profile = profileMap.get(otherUserId)
     return {
-      ...conv,
-      other_user_id: otherUserId,
-      other_user_online: isUserOnline(otherUserId),
+      id: conv.id,
+      last_message_at: conv.last_message_at || conv.created_at,
+      unread_count: 0,
+      contact: {
+        id: otherUserId,
+        full_name: profile?.full_name || 'Utilisateur',
+        avatar_url: profile?.avatar_url || null,
+        is_verified: Boolean(profile?.is_verified),
+        is_online: isUserOnline(otherUserId),
+      },
+      last_message: lastMsgMap.get(conv.id) || null,
     }
   })
 
@@ -89,7 +132,7 @@ async function getOrCreateConversation(req: Request, res: Response): Promise<voi
     return
   }
 
-  const recipientId = String(req.body?.recipient_id ?? '').trim()
+  const recipientId = String(req.body?.recipient_id ?? req.body?.target_user_id ?? '').trim()
   if (!recipientId || recipientId === auth.userId) {
     res.status(400).json({ error: 'recipient_id invalide.' })
     return
@@ -158,6 +201,11 @@ async function getChatUploadUrl(req: Request, res: Response): Promise<void> {
     return
   }
 
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    res.status(500).json({ error: 'Variables SUPABASE_URL ou SUPABASE_ANON_KEY manquantes sur Render.' })
+    return
+  }
+
   const conversationId = String(req.body?.conversation_id ?? '').trim()
   const ext = String(req.body?.ext ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
   if (!conversationId) {
@@ -176,14 +224,16 @@ async function getChatUploadUrl(req: Request, res: Response): Promise<void> {
       apikey: SUPABASE_ANON_KEY,
       'Content-Type': 'application/json',
     },
+    body: JSON.stringify({}),
   })
 
+  const signText = await signRes.text()
   if (!signRes.ok) {
-    res.status(400).json({ error: 'Impossible de générer l’URL signée.' })
+    res.status(400).json({ error: 'Impossible de générer l’URL signée.', details: signText })
     return
   }
 
-  const signJson = (await signRes.json()) as { url?: string }
+  const signJson = JSON.parse(signText) as { url?: string }
   if (!signJson.url) {
     res.status(500).json({ error: 'URL signée manquante.' })
     return
