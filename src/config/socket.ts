@@ -1,38 +1,59 @@
-// =====================================================
-// WEBSOCKET SOCKET.IO — src/config/socket.ts
-// Temps réel : messages, typing, read, présence
-// =====================================================
-
+// src/config/socket.ts
 import { Server as HttpServer } from 'http'
-import { Server as SocketIOServer, Socket } from 'socket.io'
+import { Server, Socket } from 'socket.io'
 import { supabaseAdmin } from './supabase'
 import { touchUserPresenceIfNeeded } from './presence'
 
-interface AuthedSocket extends Socket {
+export interface AuthedSocket extends Socket {
   userId?: string
 }
 
-export function initChatSocket(httpServer: HttpServer, allowedOrigins: string[]): SocketIOServer {
-  const io = new SocketIOServer(httpServer, {
+let io: Server | null = null
+const onlineUsers = new Map<string, Set<string>>()
+
+export function getIO(): Server | null {
+  return io
+}
+
+export function isUserOnline(userId: string): boolean {
+  const sockets = onlineUsers.get(userId)
+  return Boolean(sockets && sockets.size > 0)
+}
+
+export function getOnlineUserIds(): string[] {
+  return Array.from(onlineUsers.keys())
+}
+
+export function emitNewMessage(conversationId: string, recipientId: string | null, message: any): void {
+  if (!io) return
+  io.to(`conversation:${conversationId}`).emit('message:new', message)
+  if (recipientId) {
+    io.to(`user:${recipientId}`).emit('message:new', message)
+    io.to(`user:${recipientId}`).emit('conversation:updated', {
+      conversation_id: conversationId,
+      last_message: message,
+    })
+  }
+}
+
+export function initSocket(httpServer: HttpServer): Server {
+  io = new Server(httpServer, {
     cors: {
-      origin: allowedOrigins.length > 0 ? allowedOrigins : true,
+      origin: '*',
       methods: ['GET', 'POST'],
-      credentials: true,
     },
-    transports: ['websocket', 'polling'],
   })
 
   io.use(async (socket: AuthedSocket, next) => {
     try {
       const token =
-        typeof socket.handshake.auth?.token === 'string'
-          ? socket.handshake.auth.token
-          : typeof socket.handshake.headers?.authorization === 'string'
-            ? socket.handshake.headers.authorization.replace(/^Bearer\s+/i, '')
-            : ''
+        socket.handshake.auth?.token ||
+        (typeof socket.handshake.headers?.authorization === 'string'
+          ? socket.handshake.headers.authorization.replace(/^Bearer\s+/i, '')
+          : '')
 
       if (!token) {
-        return next(new Error('Token manquant'))
+        return next(new Error('Token requis'))
       }
 
       const { data, error } = await supabaseAdmin.auth.getUser(token)
@@ -43,7 +64,7 @@ export function initChatSocket(httpServer: HttpServer, allowedOrigins: string[])
       socket.userId = data.user.id
       next()
     } catch {
-      next(new Error('Erreur authentification socket'))
+      next(new Error('Authentification échouée'))
     }
   })
 
@@ -55,115 +76,60 @@ export function initChatSocket(httpServer: HttpServer, allowedOrigins: string[])
     }
 
     socket.join(`user:${userId}`)
+
+    let userSockets = onlineUsers.get(userId)
+    const wasOffline = !userSockets || userSockets.size === 0
+    if (!userSockets) {
+      userSockets = new Set()
+      onlineUsers.set(userId, userSockets)
+    }
+    userSockets.add(socket.id)
+
     await touchUserPresenceIfNeeded(userId)
 
-    socket.on('heartbeat', async () => {
-      await touchUserPresenceIfNeeded(userId)
-    })
+    if (wasOffline) {
+      io?.emit('presence:update', { user_id: userId, is_online: true, last_seen_at: new Date().toISOString() })
+    }
 
-    socket.on('join_conversation', async (conversationId: string) => {
-      if (!conversationId) return
-      const { data: conv } = await supabaseAdmin
-        .from('conversations')
-        .select('id, participant_1, participant_2')
-        .eq('id', conversationId)
-        .single()
+    socket.emit('presence:list', { online_user_ids: getOnlineUserIds() })
 
-      if (conv && (conv.participant_1 === userId || conv.participant_2 === userId)) {
-        socket.join(`conv:${conversationId}`)
+    socket.on('conversation:join', (conversationId: string) => {
+      if (typeof conversationId === 'string' && conversationId.trim()) {
+        socket.join(`conversation:${conversationId.trim()}`)
       }
     })
 
-    socket.on('leave_conversation', (conversationId: string) => {
-      if (conversationId) {
-        socket.leave(`conv:${conversationId}`)
+    socket.on('conversation:leave', (conversationId: string) => {
+      if (typeof conversationId === 'string' && conversationId.trim()) {
+        socket.leave(`conversation:${conversationId.trim()}`)
       }
     })
 
-    socket.on('typing_start', async (payload: { conversation_id: string }) => {
+    socket.on('typing', (payload: { conversation_id?: string; is_typing?: boolean }) => {
       if (!payload?.conversation_id) return
-      await touchUserPresenceIfNeeded(userId)
-      socket.to(`conv:${payload.conversation_id}`).emit('user_typing', {
+      socket.to(`conversation:${payload.conversation_id}`).emit('typing', {
         conversation_id: payload.conversation_id,
         user_id: userId,
-        typing: true,
+        is_typing: Boolean(payload.is_typing),
       })
     })
 
-    socket.on('typing_stop', (payload: { conversation_id: string }) => {
-      if (!payload?.conversation_id) return
-      socket.to(`conv:${payload.conversation_id}`).emit('user_typing', {
-        conversation_id: payload.conversation_id,
-        user_id: userId,
-        typing: false,
-      })
-    })
+    socket.on('disconnect', async () => {
+      const sockets = onlineUsers.get(userId)
+      if (!sockets) return
 
-    socket.on(
-      'send_message',
-      async (payload: {
-        conversation_id: string
-        type?: 'text' | 'image' | 'audio'
-        content: string
-        media_duration?: number | null
-      }) => {
-        if (!payload?.conversation_id || !payload?.content?.trim()) return
-        await touchUserPresenceIfNeeded(userId)
-
-        const { data: conv } = await supabaseAdmin
-          .from('conversations')
-          .select('id, participant_1, participant_2')
-          .eq('id', payload.conversation_id)
-          .single()
-
-        if (!conv || (conv.participant_1 !== userId && conv.participant_2 !== userId)) {
-          return
+      sockets.delete(socket.id)
+      if (sockets.size === 0) {
+        onlineUsers.delete(userId)
+        try {
+          await supabaseAdmin
+            .from('profiles')
+            .update({ last_seen_at: new Date().toISOString() })
+            .eq('id', userId)
+        } catch {
+          // Ignorer
         }
-
-        const msgType = payload.type === 'image' || payload.type === 'audio' ? payload.type : 'text'
-
-        const { data: inserted, error } = await supabaseAdmin
-          .from('messages')
-          .insert({
-            conversation_id: payload.conversation_id,
-            sender_id: userId,
-            type: msgType,
-            content: payload.content.trim(),
-            media_duration: payload.media_duration ?? null,
-          })
-          .select('*')
-          .single()
-
-        if (error || !inserted) {
-          socket.emit('message_error', { error: 'Impossible d’envoyer le message.' })
-          return
-        }
-
-        const recipientId = conv.participant_1 === userId ? conv.participant_2 : conv.participant_1
-
-        io.to(`conv:${payload.conversation_id}`).emit('receive_message', inserted)
-        io.to(`user:${recipientId}`).emit('unread_updated', {
-          conversation_id: payload.conversation_id,
-          message: inserted,
-        })
-      }
-    )
-
-    socket.on('mark_read', async (payload: { conversation_id: string }) => {
-      if (!payload?.conversation_id) return
-
-      const { error } = await supabaseAdmin
-        .from('messages')
-        .update({ is_read: true })
-        .eq('conversation_id', payload.conversation_id)
-        .neq('sender_id', userId)
-        .eq('is_read', false)
-
-      if (!error) {
-        socket.to(`conv:${payload.conversation_id}`).emit('messages_read', {
-          conversation_id: payload.conversation_id,
-          reader_id: userId,
-        })
+        io?.emit('presence:update', { user_id: userId, is_online: false, last_seen_at: new Date().toISOString() })
       }
     })
   })
