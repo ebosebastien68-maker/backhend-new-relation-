@@ -10,7 +10,8 @@ import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import { createServer } from 'http'
 import routes from './src/routes'
-import { initChatSocket } from './src/config/socket'
+import { initSocket } from './src/config/socket'
+
 const app  = express()
 const PORT = process.env.PORT || 3000
 
@@ -110,7 +111,7 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 })
 
 const httpServer = createServer(app)
-const io         = initChatSocket(httpServer, allowedOrigins)
+const io         = initSocket(httpServer)
 
 httpServer.listen(PORT, () => {
   console.log('')
