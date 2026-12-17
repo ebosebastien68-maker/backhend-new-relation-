@@ -4,6 +4,8 @@ import { supabaseAdmin, getClientForUser } from '../config/supabase'
 import { touchUserPresenceIfNeeded } from '../config/presence'
 import { emitNewMessage, isUserOnline } from '../config/socket'
 
+const SUPABASE_URL = process.env.SUPABASE_URL || ''
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || ''
 const VALID_MESSAGE_TYPES = ['text', 'image', 'audio'] as const
 
 function extractBearerToken(req: Request): string | null {
@@ -34,6 +36,9 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       return
     case 'get_messages':
       await getMessages(req, res)
+      return
+    case 'get_upload_url':
+      await getChatUploadUrl(req, res)
       return
     case 'send_message':
       await sendMessage(req, res)
@@ -146,6 +151,52 @@ async function getMessages(req: Request, res: Response): Promise<void> {
   res.status(200).json({ messages: data ?? [] })
 }
 
+async function getChatUploadUrl(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise.' })
+    return
+  }
+
+  const conversationId = String(req.body?.conversation_id ?? '').trim()
+  const ext = String(req.body?.ext ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
+  if (!conversationId) {
+    res.status(400).json({ error: 'conversation_id requis.' })
+    return
+  }
+
+  const timestamp = Date.now()
+  const path = `${auth.userId}/chat/${conversationId}/${timestamp}.${ext}`
+  const signEndpoint = `${SUPABASE_URL}/storage/v1/object/upload/sign/chat-media/${path}`
+
+  const signRes = await fetch(signEndpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      apikey: SUPABASE_ANON_KEY,
+      'Content-Type': 'application/json',
+    },
+  })
+
+  if (!signRes.ok) {
+    res.status(400).json({ error: 'Impossible de générer l’URL signée.' })
+    return
+  }
+
+  const signJson = (await signRes.json()) as { url?: string }
+  if (!signJson.url) {
+    res.status(500).json({ error: 'URL signée manquante.' })
+    return
+  }
+
+  const signedUrl = signJson.url.startsWith('http')
+    ? signJson.url
+    : `${SUPABASE_URL}/storage/v1${signJson.url}`
+  const publicUrl = `${SUPABASE_URL}/storage/v1/object/public/chat-media/${path}`
+
+  res.status(200).json({ signed_url: signedUrl, path, public_url: publicUrl })
+}
+
 async function sendMessage(req: Request, res: Response): Promise<void> {
   const auth = await authenticateRequest(req)
   if (!auth) {
@@ -157,7 +208,8 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
   const content = String(req.body?.content ?? '').trim()
   const rawType = String(req.body?.message_type ?? 'text').trim()
   const messageType = (VALID_MESSAGE_TYPES as readonly string[]).includes(rawType) ? rawType : 'text'
-  const mediaUrl = typeof req.body?.media_url === 'string' ? req.body.media_url.trim() : null
+  const mediaPath = typeof req.body?.media_path === 'string' ? req.body.media_path.trim() : null
+  const mediaUrlRaw = typeof req.body?.media_url === 'string' ? req.body.media_url.trim() : null
   const mediaDuration = Number.isFinite(Number(req.body?.media_duration))
     ? Math.max(0, Math.round(Number(req.body.media_duration)))
     : null
@@ -172,9 +224,21 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
     return
   }
 
-  if ((messageType === 'image' || messageType === 'audio') && !mediaUrl) {
-    res.status(400).json({ error: 'media_url requis pour une image ou une note vocale.' })
-    return
+  let finalMediaUrl: string | null = null
+  if (messageType === 'image' || messageType === 'audio') {
+    if (mediaPath) {
+      const expectedPrefix = `${auth.userId}/chat/${conversationId}/`
+      if (!mediaPath.startsWith(expectedPrefix)) {
+        res.status(403).json({ error: 'Chemin média invalide.' })
+        return
+      }
+      finalMediaUrl = `${SUPABASE_URL}/storage/v1/object/public/chat-media/${mediaPath}`
+    } else if (mediaUrlRaw) {
+      finalMediaUrl = mediaUrlRaw
+    } else {
+      res.status(400).json({ error: 'media_path ou media_url requis pour une image ou une note vocale.' })
+      return
+    }
   }
 
   const { data: conv } = await supabaseAdmin
@@ -198,7 +262,7 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
       sender_id: auth.userId,
       content: content || (messageType === 'image' ? 'Image' : 'Note vocale'),
       message_type: messageType,
-      media_url: mediaUrl,
+      media_url: finalMediaUrl,
       media_duration: mediaDuration,
     })
     .select('id, conversation_id, sender_id, content, message_type, media_url, media_duration, created_at')
