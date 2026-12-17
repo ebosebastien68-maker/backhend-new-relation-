@@ -62,8 +62,8 @@ async function listConversations(req: Request, res: Response): Promise<void> {
   const { data, error } = await userClient
     .from('conversations')
     .select('*')
-    .or(`user1_id.eq.${auth.userId},user2_id.eq.${auth.userId}`)
-    .order('updated_at', { ascending: false })
+    .or(`participant_1.eq.${auth.userId},participant_2.eq.${auth.userId}`)
+    .order('last_message_at', { ascending: false })
 
   if (error) {
     res.status(500).json({ error: error.message })
@@ -71,7 +71,7 @@ async function listConversations(req: Request, res: Response): Promise<void> {
   }
 
   const conversations = (data ?? []).map((conv: any) => {
-    const otherUserId = conv.user1_id === auth.userId ? conv.user2_id : conv.user1_id
+    const otherUserId = conv.participant_1 === auth.userId ? conv.participant_2 : conv.participant_1
     return {
       ...conv,
       other_user_id: otherUserId,
@@ -95,13 +95,13 @@ async function getOrCreateConversation(req: Request, res: Response): Promise<voi
     return
   }
 
-  const [u1, u2] = [auth.userId, recipientId].sort()
+  const [p1, p2] = [auth.userId, recipientId].sort()
 
   const { data: existing } = await supabaseAdmin
     .from('conversations')
     .select('*')
-    .eq('user1_id', u1)
-    .eq('user2_id', u2)
+    .eq('participant_1', p1)
+    .eq('participant_2', p2)
     .maybeSingle()
 
   if (existing) {
@@ -111,7 +111,7 @@ async function getOrCreateConversation(req: Request, res: Response): Promise<voi
 
   const { data: created, error } = await supabaseAdmin
     .from('conversations')
-    .insert({ user1_id: u1, user2_id: u2 })
+    .insert({ participant_1: p1, participant_2: p2 })
     .select('*')
     .single()
 
@@ -243,7 +243,7 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
 
   const { data: conv } = await supabaseAdmin
     .from('conversations')
-    .select('id, user1_id, user2_id')
+    .select('id, participant_1, participant_2')
     .eq('id', conversationId)
     .maybeSingle()
 
@@ -252,7 +252,7 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
     return
   }
 
-  const recipientId = conv.user1_id === auth.userId ? conv.user2_id : conv.user1_id
+  const recipientId = conv.participant_1 === auth.userId ? conv.participant_2 : conv.participant_1
 
   const userClient = getClientForUser(auth.token)
   const { data: message, error } = await userClient
@@ -275,7 +275,7 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
 
   await supabaseAdmin
     .from('conversations')
-    .update({ updated_at: new Date().toISOString() })
+    .update({ last_message_at: new Date().toISOString() })
     .eq('id', conversationId)
 
   emitNewMessage(conversationId, recipientId, message)
