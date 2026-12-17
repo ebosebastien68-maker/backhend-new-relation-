@@ -1,8 +1,4 @@
-// =====================================================
-// HANDLER PROFILS PUBLICS + LIKES + COMMENTAIRES + SIGNALEMENT
 // src/handlers/publicProfiles.ts
-// =====================================================
-
 import { Request, Response } from 'express'
 import { supabaseAnon, supabaseAdmin, getClientForUser } from '../config/supabase'
 import { touchUserPresenceIfNeeded } from '../config/presence'
@@ -59,9 +55,6 @@ export async function handlePublicProfiles(req: Request, res: Response): Promise
 }
 
 async function listOrderedPublicProfiles(req: Request, res: Response): Promise<void> {
-  // Déconnecte automatiquement les utilisateurs inactifs depuis > 60s
-  await supabaseAdmin.rpc('refresh_offline_statuses').catch(() => {})
-
   const category = typeof req.body?.category === 'string'
     ? req.body.category
     : typeof req.query?.category === 'string'
@@ -76,29 +69,14 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
   const authUser = await authenticateRequest(req)
 
   let query = supabaseAnon
-    .from('profiles')
-    .select(`
-      id,
-      slug,
-      full_name,
-      account_type,
-      objective_category,
-      objective_description,
-      is_verified,
-      is_online,
-      last_seen_at,
-      avatar_url,
-      created_at,
-      profile_display_orders ( display_number )
-    `)
-    .eq('account_type', 'public')
-    .eq('is_hidden', false)
+    .from('v_public_profiles')
+    .select('*', { count: 'exact' })
 
   if (category && (VALID_CATEGORIES as readonly string[]).includes(category)) {
     query = query.eq('objective_category', category)
   }
 
-  const { data: rawProfiles, error } = await query
+  const { data: profiles, count, error } = await query.range(offset, offset + limit - 1)
 
   if (error) {
     console.error('[publicProfiles] Erreur chargement profils :', error.message)
@@ -106,77 +84,29 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     return
   }
 
-  const sorted = (rawProfiles ?? []).sort((a: any, b: any) => {
-    const orderA = Array.isArray(a.profile_display_orders)
-      ? a.profile_display_orders[0]?.display_number
-      : a.profile_display_orders?.display_number
-    const orderB = Array.isArray(b.profile_display_orders)
-      ? b.profile_display_orders[0]?.display_number
-      : b.profile_display_orders?.display_number
-
-    // 1, 2, 3... sont classés en haut (ordre croissant). 0 ou null => en bas.
-    const numA = typeof orderA === 'number' && orderA > 0 ? orderA : Number.MAX_SAFE_INTEGER
-    const numB = typeof orderB === 'number' && orderB > 0 ? orderB : Number.MAX_SAFE_INTEGER
-
-    if (numA !== numB) return numA - numB
-    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-  })
-
-  const total      = sorted.length
-  const paginated  = sorted.slice(offset, offset + limit)
-  const profileIds = paginated.map((p: any) => p.id)
-
-  let likesData: Array<{ profile_id: string; user_id: string }> = []
-  let commentsData: Array<{ profile_id: string }> = []
-
-  if (profileIds.length > 0) {
-    const [likesRes, commentsRes] = await Promise.all([
-      supabaseAnon
-        .from('profile_likes')
-        .select('profile_id, user_id')
-        .in('profile_id', profileIds),
-      supabaseAnon
-        .from('profile_comments')
-        .select('profile_id')
-        .in('profile_id', profileIds),
-    ])
-
-    likesData = likesRes.data ?? []
-    commentsData = commentsRes.data ?? []
-  }
-
-  const likesCountMap: Record<string, number> = {}
+  const profileIds = (profiles ?? []).map((p: any) => p.id)
   const likedByMeMap: Record<string, boolean> = {}
-  for (const row of likesData) {
-    likesCountMap[row.profile_id] = (likesCountMap[row.profile_id] ?? 0) + 1
-    if (authUser && row.user_id === authUser.userId) {
+
+  if (authUser && profileIds.length > 0) {
+    const { data: myLikes } = await supabaseAnon
+      .from('profile_likes')
+      .select('profile_id')
+      .eq('user_id', authUser.userId)
+      .in('profile_id', profileIds)
+
+    for (const row of myLikes ?? []) {
       likedByMeMap[row.profile_id] = true
     }
   }
 
-  const commentsCountMap: Record<string, number> = {}
-  for (const row of commentsData) {
-    commentsCountMap[row.profile_id] = (commentsCountMap[row.profile_id] ?? 0) + 1
-  }
-
-  const nowMs = Date.now()
-  const sanitizedProfiles = paginated.map((p: any) => {
-    const { profile_display_orders: _hiddenOrder, ...rest } = p
-    const lastSeenMs = p.last_seen_at ? new Date(p.last_seen_at).getTime() : 0
-    const isActuallyOnline = Boolean(p.is_online && lastSeenMs > 0 && nowMs - lastSeenMs <= 60_000)
-
-    return {
-      ...rest,
-      is_online: isActuallyOnline,
-      likes_count: likesCountMap[p.id] ?? 0,
-      comments_count: commentsCountMap[p.id] ?? 0,
-      liked_by_me: Boolean(likedByMeMap[p.id]),
-    }
-  })
+  const result = (profiles ?? []).map((p: any) => ({
+    ...p,
+    liked_by_me: Boolean(likedByMeMap[p.id]),
+  }))
 
   res.status(200).json({
-    profiles: sanitizedProfiles,
-    total,
+    profiles: result,
+    total: count ?? result.length,
     limit,
     offset,
   })
@@ -190,11 +120,9 @@ async function getPublicProfileBySlug(req: Request, res: Response): Promise<void
   }
 
   const { data, error } = await supabaseAnon
-    .from('profiles')
-    .select('id, slug, full_name, account_type, objective_category, objective_description, is_verified, is_online, last_seen_at, avatar_url, created_at')
+    .from('v_public_profiles')
+    .select('*')
     .eq('slug', slug)
-    .eq('account_type', 'public')
-    .eq('is_hidden', false)
     .maybeSingle()
 
   if (error || !data) {
@@ -240,7 +168,7 @@ async function reportPublicProfile(req: Request, res: Response): Promise<void> {
 
   const { data: updated } = await supabaseAdmin
     .from('profiles')
-    .select('is_hidden, reports_count')
+    .select('is_hidden')
     .eq('id', profileId)
     .single()
 
@@ -429,4 +357,4 @@ async function deleteProfileComment(req: Request, res: Response): Promise<void> 
   }
 
   res.status(200).json({ deleted: true })
-       }
+}
