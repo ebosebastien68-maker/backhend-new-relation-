@@ -1,4 +1,4 @@
-// src/config/socket.ts
+// src/config/socket.ts (ajout de l'événement recording / enregistrement vocal en cours)
 import { Server as HttpServer } from 'http'
 import { Server, Socket } from 'socket.io'
 import { supabaseAdmin } from './supabase'
@@ -36,7 +36,7 @@ export function emitNewMessage(conversationId: string, recipientId: string | nul
   }
 }
 
-export function initSocket(httpServer: HttpServer, _origins?: any): Server {
+export function initSocket(httpServer: HttpServer): Server {
   io = new Server(httpServer, {
     cors: {
       origin: '*',
@@ -114,6 +114,19 @@ export function initSocket(httpServer: HttpServer, _origins?: any): Server {
       })
     })
 
+    socket.on('recording', (payload: { conversation_id?: string; is_recording?: boolean }) => {
+      if (!payload?.conversation_id) return
+      socket.to(`conversation:${payload.conversation_id}`).emit('recording', {
+        conversation_id: payload.conversation_id,
+        user_id: userId,
+        is_recording: Boolean(payload.is_recording),
+      })
+    })
+
+    socket.on('heartbeat', async () => {
+      await touchUserPresenceIfNeeded(userId)
+    })
+
     socket.on('disconnect', async () => {
       const sockets = onlineUsers.get(userId)
       if (!sockets) return
@@ -136,5 +149,3 @@ export function initSocket(httpServer: HttpServer, _origins?: any): Server {
 
   return io
 }
-
-export { initSocket as initChatSocket }
