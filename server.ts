@@ -11,7 +11,6 @@ import rateLimit from 'express-rate-limit'
 import { createServer } from 'http'
 import routes from './src/routes'
 import { initChatSocket } from './src/config/socket'
-import { initSocket } from './src/config/socket'
 const app  = express()
 const PORT = process.env.PORT || 3000
 
