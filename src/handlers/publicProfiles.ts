@@ -114,8 +114,9 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
       ? b.profile_display_orders[0]?.display_number
       : b.profile_display_orders?.display_number
 
-    const numA = typeof orderA === 'number' ? orderA : Number.MAX_SAFE_INTEGER
-    const numB = typeof orderB === 'number' ? orderB : Number.MAX_SAFE_INTEGER
+    // 1, 2, 3... sont classés en haut (ordre croissant). 0 ou null => en bas.
+    const numA = typeof orderA === 'number' && orderA > 0 ? orderA : Number.MAX_SAFE_INTEGER
+    const numB = typeof orderB === 'number' && orderB > 0 ? orderB : Number.MAX_SAFE_INTEGER
 
     if (numA !== numB) return numA - numB
     return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
@@ -428,4 +429,4 @@ async function deleteProfileComment(req: Request, res: Response): Promise<void> 
   }
 
   res.status(200).json({ deleted: true })
-}
+       }
