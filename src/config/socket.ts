@@ -36,6 +36,16 @@ export function emitNewMessage(conversationId: string, recipientId: string | nul
   }
 }
 
+export function emitMessageDeleted(conversationId: string, participantIds: string[], messageId: string): void {
+  if (!io) return
+  // Un seul envoi par socket, même s'il est dans plusieurs de ces salons
+  const rooms = [`conversation:${conversationId}`, ...participantIds.map((id) => `user:${id}`)]
+  io.to(rooms).emit('message:deleted', {
+    conversation_id: conversationId,
+    message_id: messageId,
+  })
+}
+
 export function initSocket(httpServer: HttpServer): Server {
   io = new Server(httpServer, {
     cors: {
@@ -93,20 +103,39 @@ export function initSocket(httpServer: HttpServer): Server {
 
     socket.emit('presence:list', { online_user_ids: getOnlineUserIds() })
 
-    socket.on('conversation:join', (conversationId: string) => {
-      if (typeof conversationId === 'string' && conversationId.trim()) {
-        socket.join(`conversation:${conversationId.trim()}`)
+    // Salons demandés et pas encore quittés (la vérification en base est asynchrone)
+    const requestedRooms = new Set<string>()
+
+    socket.on('conversation:join', async (conversationId: string) => {
+      if (typeof conversationId !== 'string' || !conversationId.trim()) return
+      const id = conversationId.trim()
+      requestedRooms.add(id)
+
+      try {
+        const { data: conv } = await supabaseAdmin
+          .from('conversations')
+          .select('participant_1, participant_2')
+          .eq('id', id)
+          .maybeSingle()
+
+        if (!conv || (conv.participant_1 !== userId && conv.participant_2 !== userId)) return
+        if (requestedRooms.has(id)) socket.join(`conversation:${id}`)
+      } catch {
+        // En cas d'erreur, on ne rejoint pas le salon
       }
     })
 
     socket.on('conversation:leave', (conversationId: string) => {
       if (typeof conversationId === 'string' && conversationId.trim()) {
-        socket.leave(`conversation:${conversationId.trim()}`)
+        const id = conversationId.trim()
+        requestedRooms.delete(id)
+        socket.leave(`conversation:${id}`)
       }
     })
 
     socket.on('typing', (payload: { conversation_id?: string; is_typing?: boolean }) => {
       if (!payload?.conversation_id) return
+      if (!socket.rooms.has(`conversation:${payload.conversation_id}`)) return
       socket.to(`conversation:${payload.conversation_id}`).emit('typing', {
         conversation_id: payload.conversation_id,
         user_id: userId,
@@ -116,6 +145,7 @@ export function initSocket(httpServer: HttpServer): Server {
 
     socket.on('recording', (payload: { conversation_id?: string; is_recording?: boolean }) => {
       if (!payload?.conversation_id) return
+      if (!socket.rooms.has(`conversation:${payload.conversation_id}`)) return
       socket.to(`conversation:${payload.conversation_id}`).emit('recording', {
         conversation_id: payload.conversation_id,
         user_id: userId,
