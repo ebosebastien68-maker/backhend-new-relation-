@@ -136,3 +136,4 @@ export function initSocket(httpServer: HttpServer): Server {
 
   return io
 }
+export { initSocket as initChatSocket }
