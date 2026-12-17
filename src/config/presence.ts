@@ -1,7 +1,4 @@
-// =====================================================
-// PRÉSENCE UTILISATEUR (> 60s) — src/config/presence.ts
-// =====================================================
-
+// src/config/presence.ts
 import { supabaseAdmin } from './supabase'
 
 const lastPresenceUpdateCache = new Map<string, number>()
@@ -19,7 +16,9 @@ export async function touchUserPresenceIfNeeded(userId: string): Promise<void> {
 
   lastPresenceUpdateCache.set(userId, now)
 
-  await supabaseAdmin
-    .rpc('touch_user_presence', { p_user_id: userId })
-    .catch(() => {})
+  try {
+    await supabaseAdmin.rpc('touch_user_presence', { p_user_id: userId })
+  } catch {
+    // Ignorer
+  }
 }
