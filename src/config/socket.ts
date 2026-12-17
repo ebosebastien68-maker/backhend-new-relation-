@@ -36,7 +36,7 @@ export function emitNewMessage(conversationId: string, recipientId: string | nul
   }
 }
 
-export function initSocket(httpServer: HttpServer): Server {
+export function initSocket(httpServer: HttpServer, _origins?: any): Server {
   io = new Server(httpServer, {
     cors: {
       origin: '*',
@@ -136,4 +136,5 @@ export function initSocket(httpServer: HttpServer): Server {
 
   return io
 }
+
 export { initSocket as initChatSocket }
