@@ -5,6 +5,9 @@ import { touchUserPresenceIfNeeded } from '../config/presence'
 
 const VALID_CATEGORIES = ['business', 'love', 'friendship'] as const
 
+const SEARCH_MAX_LENGTH = 100
+const SEARCH_MAX_TERMS  = 5
+
 function extractBearerToken(req: Request): string | null {
   const authHeader = req.headers.authorization
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -22,6 +25,28 @@ async function authenticateRequest(req: Request): Promise<{ userId: string; toke
 
   await touchUserPresenceIfNeeded(data.user.id)
   return { userId: data.user.id, token }
+}
+
+// Échappe les caractères spéciaux de LIKE/ILIKE (\, % et _) pour qu'ils soient traités comme du texte
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&')
+}
+
+// Découpe la recherche en mots (max 5) : "ebo seb" trouve "Sébastien Ebo" quel que soit l'ordre
+function extractSearchTerms(req: Request): string[] {
+  const raw = typeof req.body?.search === 'string'
+    ? req.body.search
+    : typeof req.query?.search === 'string'
+      ? req.query.search
+      : ''
+
+  return raw
+    .trim()
+    .slice(0, SEARCH_MAX_LENGTH)
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, SEARCH_MAX_TERMS)
+    .map(escapeLikePattern)
 }
 
 export async function handlePublicProfiles(req: Request, res: Response): Promise<void> {
@@ -61,6 +86,8 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
       ? req.query.category
       : undefined
 
+  const searchTerms = extractSearchTerms(req)
+
   const limitRaw  = Number(req.body?.limit ?? req.query?.limit ?? 100)
   const offsetRaw = Number(req.body?.offset ?? req.query?.offset ?? 0)
   const limit     = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 100) : 100
@@ -74,6 +101,11 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   if (category && (VALID_CATEGORIES as readonly string[]).includes(category)) {
     query = query.eq('objective_category', category)
+  }
+
+  // Recherche par nom complet : chaque mot doit être présent (ET), insensible à la casse
+  for (const term of searchTerms) {
+    query = query.ilike('full_name', `%${term}%`)
   }
 
   const { data: profiles, count, error } = await query.range(offset, offset + limit - 1)
