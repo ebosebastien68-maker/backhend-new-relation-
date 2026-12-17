@@ -46,6 +46,9 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     case 'get_or_create_conversation':
       await getOrCreateConversation(req, res)
       return
+    case 'delete_message':
+      await deleteMessage(req, res)
+      return
     default:
       res.status(400).json({ error: 'Action invalide.' })
   }
@@ -331,4 +334,73 @@ async function sendMessage(req: Request, res: Response): Promise<void> {
   emitNewMessage(conversationId, recipientId, message)
 
   res.status(201).json({ message })
+}
+
+async function deleteMessage(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise.' })
+    return
+  }
+
+  const messageId = String(req.body?.message_id ?? '').trim()
+  if (!messageId) {
+    res.status(400).json({ error: 'message_id requis.' })
+    return
+  }
+
+  // Le filtre sur sender_id garantit qu'on ne supprime que ses propres messages
+  const { data: deleted, error } = await supabaseAdmin
+    .from('messages')
+    .delete()
+    .eq('id', messageId)
+    .eq('sender_id', auth.userId)
+    .select('id, conversation_id, media_url')
+    .maybeSingle()
+
+  if (error) {
+    res.status(500).json({ error: error.message })
+    return
+  }
+
+  if (!deleted) {
+    res.status(404).json({ error: 'Message introuvable.' })
+    return
+  }
+
+  // Supprimer le fichier seulement s'il est dans le dossier de l'utilisateur
+  const publicPrefix = `${SUPABASE_URL}/storage/v1/object/public/chat-media/`
+  const ownPrefix = `${publicPrefix}${auth.userId}/chat/${deleted.conversation_id}/`
+  const mediaUrl: string = deleted.media_url ?? ''
+  if (mediaUrl.startsWith(ownPrefix) && !mediaUrl.includes('..')) {
+    const { error: storageError } = await supabaseAdmin.storage
+      .from('chat-media')
+      .remove([mediaUrl.slice(publicPrefix.length)])
+    if (storageError) console.error('Suppression média :', storageError.message)
+  }
+
+  // Recalculer la date du dernier message de la conversation
+  const { data: latest } = await supabaseAdmin
+    .from('messages')
+    .select('created_at')
+    .eq('conversation_id', deleted.conversation_id)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  const { data: conv } = await supabaseAdmin
+    .from('conversations')
+    .select('created_at')
+    .eq('id', deleted.conversation_id)
+    .maybeSingle()
+
+  const lastMessageAt = latest?.created_at ?? conv?.created_at
+  if (lastMessageAt) {
+    await supabaseAdmin
+      .from('conversations')
+      .update({ last_message_at: lastMessageAt })
+      .eq('id', deleted.conversation_id)
+  }
+
+  res.status(200).json({ deleted_message_id: deleted.id, conversation_id: deleted.conversation_id })
 }
