@@ -27,12 +27,10 @@ async function authenticateRequest(req: Request): Promise<{ userId: string; toke
   return { userId: data.user.id, token }
 }
 
-// Échappe les caractères spéciaux de LIKE/ILIKE (\, % et _) pour qu'ils soient traités comme du texte
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&')
 }
 
-// Découpe la recherche en mots (max 5) : "ebo seb" trouve "Sébastien Ebo" quel que soit l'ordre
 function extractSearchTerms(req: Request): string[] {
   const raw = typeof req.body?.search === 'string'
     ? req.body.search
@@ -49,6 +47,19 @@ function extractSearchTerms(req: Request): string[] {
     .map(escapeLikePattern)
 }
 
+function normalizeAuthor(userObj: any, adminObj: any) {
+  const author = userObj ?? adminObj ?? null
+  if (!author) return null
+  return {
+    id: author.id,
+    full_name: author.full_name,
+    avatar_url: author.avatar_url ?? null,
+    is_verified: Boolean(author.is_verified ?? false),
+    account_type: author.account_type ?? 'public',
+    language: author.language ?? 'fr',
+  }
+}
+
 export async function handlePublicProfiles(req: Request, res: Response): Promise<void> {
   const action = String(req.body?.action || req.query?.action || 'list')
 
@@ -63,16 +74,32 @@ export async function handlePublicProfiles(req: Request, res: Response): Promise
       await reportPublicProfile(req, res)
       return
     case 'get_interactions':
-      await getProfileInteractions(req, res)
+    case 'get_stars':
+      await getProfileStars(req, res)
       return
-    case 'toggle_like':
-      await toggleProfileLike(req, res)
+    case 'set_star':
+      await setProfileStar(req, res)
+      return
+    case 'delete_star':
+      await deleteProfileStar(req, res)
+      return
+    case 'mark_seen':
+      await markProfileSeen(req, res)
+      return
+    case 'list_comments':
+      await listProfileComments(req, res)
       return
     case 'add_comment':
       await addProfileComment(req, res)
       return
     case 'delete_comment':
       await deleteProfileComment(req, res)
+      return
+    case 'add_reply':
+      await addCommentReply(req, res)
+      return
+    case 'delete_reply':
+      await deleteCommentReply(req, res)
       return
     default:
       res.status(400).json({ error: 'Action invalide.' })
@@ -95,6 +122,24 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   const authUser = await authenticateRequest(req)
 
+  let seenProfileIds: string[] = []
+
+  if (authUser) {
+    const userClient = getClientForUser(authUser.token)
+    const { data: seenRows, error: seenError } = await userClient
+      .from('profile_views')
+      .select('profile_id')
+      .eq('user_id', authUser.userId)
+
+    if (seenError) {
+      console.error('[publicProfiles] Erreur chargement profils vus :', seenError.message)
+      res.status(500).json({ error: 'Impossible de charger les profils vus.' })
+      return
+    }
+
+    seenProfileIds = (seenRows ?? []).map((row: any) => row.profile_id)
+  }
+
   let query = supabaseAnon
     .from('v_public_profiles')
     .select('*', { count: 'exact' })
@@ -103,9 +148,17 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     query = query.eq('objective_category', category)
   }
 
-  // Recherche par nom complet : chaque mot doit être présent (ET), insensible à la casse
   for (const term of searchTerms) {
     query = query.ilike('full_name', `%${term}%`)
+  }
+
+  if (authUser) {
+    query = query.neq('id', authUser.userId)
+
+    if (seenProfileIds.length > 0) {
+      const formattedIds = seenProfileIds.map((id) => `"${id}"`).join(',')
+      query = query.not('id', 'in', `(${formattedIds})`)
+    }
   }
 
   const { data: profiles, count, error } = await query.range(offset, offset + limit - 1)
@@ -117,23 +170,29 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
   }
 
   const profileIds = (profiles ?? []).map((p: any) => p.id)
-  const likedByMeMap: Record<string, boolean> = {}
+  const myStarMap: Record<string, number> = {}
 
   if (authUser && profileIds.length > 0) {
-    const { data: myLikes } = await supabaseAnon
-      .from('profile_likes')
-      .select('profile_id')
+    const userClient = getClientForUser(authUser.token)
+
+    const { data: myStars } = await userClient
+      .from('profile_stars')
+      .select('profile_id, stars')
+      .eq('rater_type', 'user')
       .eq('user_id', authUser.userId)
       .in('profile_id', profileIds)
 
-    for (const row of myLikes ?? []) {
-      likedByMeMap[row.profile_id] = true
+    for (const row of myStars ?? []) {
+      myStarMap[row.profile_id] = row.stars
     }
   }
 
   const result = (profiles ?? []).map((p: any) => ({
     ...p,
-    liked_by_me: Boolean(likedByMeMap[p.id]),
+    comments: Array.isArray(p.comments) ? p.comments : [],
+    comments_count: Number(p.comments_count ?? (Array.isArray(p.comments) ? p.comments.length : 0)),
+    my_star: myStarMap[p.id] ?? null,
+    seen_by_me: false,
   }))
 
   res.status(200).json({
@@ -151,6 +210,8 @@ async function getPublicProfileBySlug(req: Request, res: Response): Promise<void
     return
   }
 
+  const authUser = await authenticateRequest(req)
+
   const { data, error } = await supabaseAnon
     .from('v_public_profiles')
     .select('*')
@@ -162,7 +223,41 @@ async function getPublicProfileBySlug(req: Request, res: Response): Promise<void
     return
   }
 
-  res.status(200).json({ profile: data })
+  let myStar: number | null = null
+  let seenByMe = false
+
+  if (authUser) {
+    const userClient = getClientForUser(authUser.token)
+
+    const [starRes, viewRes] = await Promise.all([
+      userClient
+        .from('profile_stars')
+        .select('stars')
+        .eq('profile_id', data.id)
+        .eq('rater_type', 'user')
+        .eq('user_id', authUser.userId)
+        .maybeSingle(),
+      userClient
+        .from('profile_views')
+        .select('id')
+        .eq('profile_id', data.id)
+        .eq('user_id', authUser.userId)
+        .maybeSingle(),
+    ])
+
+    myStar = starRes.data?.stars ?? null
+    seenByMe = Boolean(viewRes.data?.id)
+  }
+
+  res.status(200).json({
+    profile: {
+      ...data,
+      comments: Array.isArray(data.comments) ? data.comments : [],
+      comments_count: Number(data.comments_count ?? (Array.isArray(data.comments) ? data.comments.length : 0)),
+      my_star: myStar,
+      seen_by_me: seenByMe,
+    },
+  })
 }
 
 async function reportPublicProfile(req: Request, res: Response): Promise<void> {
@@ -210,62 +305,170 @@ async function reportPublicProfile(req: Request, res: Response): Promise<void> {
   })
 }
 
-async function getProfileInteractions(req: Request, res: Response): Promise<void> {
+async function getProfileStars(req: Request, res: Response): Promise<void> {
   const profileId = String(req.body?.profile_id ?? req.query?.profile_id ?? '').trim()
   if (!profileId) {
     res.status(400).json({ error: 'profile_id requis.' })
     return
   }
 
-  const [likesRes, commentsRes] = await Promise.all([
+  const [starsRes, summaryRes] = await Promise.all([
     supabaseAdmin
-      .from('profile_likes')
+      .from('profile_stars')
       .select(`
         id,
+        stars,
         created_at,
-        user:profiles!profile_likes_user_id_fkey (
+        updated_at,
+        user:profiles!profile_stars_user_id_fkey (
           id,
           full_name,
           avatar_url,
           is_verified,
-          account_type
-        )
-      `)
-      .eq('profile_id', profileId)
-      .order('created_at', { ascending: false }),
-    supabaseAdmin
-      .from('profile_comments')
-      .select(`
-        id,
-        content,
-        created_at,
-        user:profiles!profile_comments_user_id_fkey (
+          account_type,
+          language
+        ),
+        admin_user:admin_users!profile_stars_admin_user_id_fkey (
           id,
           full_name,
-          avatar_url,
-          is_verified,
-          account_type
+          language
         )
       `)
       .eq('profile_id', profileId)
-      .order('created_at', { ascending: true }),
+      .order('updated_at', { ascending: false }),
+    supabaseAdmin
+      .from('profiles')
+      .select('stars_avg, stars_count, stars_sum, views_count')
+      .eq('id', profileId)
+      .maybeSingle(),
   ])
 
-  if (likesRes.error || commentsRes.error) {
-    res.status(500).json({ error: 'Impossible de charger les interactions.' })
+  if (starsRes.error) {
+    console.error('[publicProfiles] Erreur chargement étoiles :', starsRes.error.message)
+    res.status(500).json({ error: 'Impossible de charger les notes.' })
     return
   }
 
+  const ratings = (starsRes.data ?? []).map((row: any) => ({
+    id: row.id,
+    stars: row.stars,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    user: normalizeAuthor(row.user, row.admin_user),
+  }))
+
   res.status(200).json({
-    likes: likesRes.data ?? [],
-    comments: commentsRes.data ?? [],
+    stars: ratings,
+    summary: {
+      stars_avg: Number(summaryRes.data?.stars_avg ?? 0),
+      stars_count: Number(summaryRes.data?.stars_count ?? 0),
+      stars_sum: Number(summaryRes.data?.stars_sum ?? 0),
+      views_count: Number(summaryRes.data?.views_count ?? 0),
+    },
   })
 }
 
-async function toggleProfileLike(req: Request, res: Response): Promise<void> {
+async function setProfileStar(req: Request, res: Response): Promise<void> {
   const auth = await authenticateRequest(req)
   if (!auth) {
-    res.status(401).json({ error: 'Connexion requise pour aimer un profil.' })
+    res.status(401).json({ error: 'Connexion requise pour attribuer des étoiles.' })
+    return
+  }
+
+  const profileId = String(req.body?.profile_id ?? '').trim()
+  const starsRaw  = Number(req.body?.stars)
+
+  if (!profileId) {
+    res.status(400).json({ error: 'profile_id requis.' })
+    return
+  }
+
+  if (!Number.isInteger(starsRaw) || starsRaw < 1 || starsRaw > 5) {
+    res.status(400).json({ error: 'La note doit être un entier entre 1 et 5.' })
+    return
+  }
+
+  const userClient = getClientForUser(auth.token)
+
+  const { data: existing } = await userClient
+    .from('profile_stars')
+    .select('id')
+    .eq('profile_id', profileId)
+    .eq('rater_type', 'user')
+    .eq('user_id', auth.userId)
+    .maybeSingle()
+
+  if (existing?.id) {
+    const { data: updatedRow, error } = await userClient
+      .from('profile_stars')
+      .update({ stars: starsRaw })
+      .eq('id', existing.id)
+      .select('id, stars, created_at, updated_at')
+      .single()
+
+    if (error || !updatedRow) {
+      res.status(400).json({ error: error?.message ?? 'Impossible de modifier la note.' })
+      return
+    }
+
+    const { data: summary } = await supabaseAdmin
+      .from('profiles')
+      .select('stars_avg, stars_count, stars_sum, views_count')
+      .eq('id', profileId)
+      .maybeSingle()
+
+    res.status(200).json({
+      rating: updatedRow,
+      updated: true,
+      summary: {
+        stars_avg: Number(summary?.stars_avg ?? 0),
+        stars_count: Number(summary?.stars_count ?? 0),
+        stars_sum: Number(summary?.stars_sum ?? 0),
+        views_count: Number(summary?.views_count ?? 0),
+      },
+    })
+    return
+  }
+
+  const { data: insertedRow, error } = await userClient
+    .from('profile_stars')
+    .insert({
+      profile_id: profileId,
+      rater_type: 'user',
+      user_id: auth.userId,
+      admin_user_id: null,
+      stars: starsRaw,
+    })
+    .select('id, stars, created_at, updated_at')
+    .single()
+
+  if (error || !insertedRow) {
+    res.status(400).json({ error: error?.message ?? 'Impossible d’enregistrer la note.' })
+    return
+  }
+
+  const { data: summary } = await supabaseAdmin
+    .from('profiles')
+    .select('stars_avg, stars_count, stars_sum, views_count')
+    .eq('id', profileId)
+    .maybeSingle()
+
+  res.status(201).json({
+    rating: insertedRow,
+    updated: false,
+    summary: {
+      stars_avg: Number(summary?.stars_avg ?? 0),
+      stars_count: Number(summary?.stars_count ?? 0),
+      stars_sum: Number(summary?.stars_sum ?? 0),
+      views_count: Number(summary?.views_count ?? 0),
+    },
+  })
+}
+
+async function deleteProfileStar(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise.' })
     return
   }
 
@@ -277,38 +480,177 @@ async function toggleProfileLike(req: Request, res: Response): Promise<void> {
 
   const userClient = getClientForUser(auth.token)
 
-  const { data: existing } = await userClient
-    .from('profile_likes')
-    .select('id')
-    .eq('profile_id', profileId)
-    .eq('user_id', auth.userId)
-    .maybeSingle()
-
-  if (existing?.id) {
-    const { error } = await userClient
-      .from('profile_likes')
-      .delete()
-      .eq('id', existing.id)
-
-    if (error) {
-      res.status(400).json({ error: error.message })
-      return
-    }
-
-    res.status(200).json({ liked: false })
-    return
-  }
-
   const { error } = await userClient
-    .from('profile_likes')
-    .insert({ profile_id: profileId, user_id: auth.userId })
+    .from('profile_stars')
+    .delete()
+    .eq('profile_id', profileId)
+    .eq('rater_type', 'user')
+    .eq('user_id', auth.userId)
 
   if (error) {
     res.status(400).json({ error: error.message })
     return
   }
 
-  res.status(201).json({ liked: true })
+  const { data: summary } = await supabaseAdmin
+    .from('profiles')
+    .select('stars_avg, stars_count, stars_sum, views_count')
+    .eq('id', profileId)
+    .maybeSingle()
+
+  res.status(200).json({
+    deleted: true,
+    summary: {
+      stars_avg: Number(summary?.stars_avg ?? 0),
+      stars_count: Number(summary?.stars_count ?? 0),
+      stars_sum: Number(summary?.stars_sum ?? 0),
+      views_count: Number(summary?.views_count ?? 0),
+    },
+  })
+}
+
+async function markProfileSeen(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise pour marquer un profil comme vu.' })
+    return
+  }
+
+  const profileId = String(req.body?.profile_id ?? '').trim()
+  if (!profileId) {
+    res.status(400).json({ error: 'profile_id requis.' })
+    return
+  }
+
+  const userClient = getClientForUser(auth.token)
+
+  const { error } = await userClient
+    .from('profile_views')
+    .upsert(
+      {
+        profile_id: profileId,
+        user_id: auth.userId,
+        seen_at: new Date().toISOString(),
+      },
+      { onConflict: 'profile_id,user_id' }
+    )
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  const { data: summary } = await supabaseAdmin
+    .from('profiles')
+    .select('views_count')
+    .eq('id', profileId)
+    .maybeSingle()
+
+  res.status(200).json({
+    seen: true,
+    seen_by_me: true,
+    views_count: Number(summary?.views_count ?? 0),
+  })
+}
+
+async function listProfileComments(req: Request, res: Response): Promise<void> {
+  const profileId = String(req.body?.profile_id ?? req.query?.profile_id ?? '').trim()
+  if (!profileId) {
+    res.status(400).json({ error: 'profile_id requis.' })
+    return
+  }
+
+  const { data: comments, error } = await supabaseAdmin
+    .from('profile_comments')
+    .select(`
+      id,
+      profile_id,
+      content,
+      created_at,
+      updated_at,
+      user:profiles!profile_comments_user_id_fkey (
+        id,
+        full_name,
+        avatar_url,
+        is_verified,
+        account_type,
+        language
+      ),
+      admin_user:admin_users!profile_comments_admin_user_id_fkey (
+        id,
+        full_name,
+        language
+      )
+    `)
+    .eq('profile_id', profileId)
+    .order('created_at', { ascending: true })
+
+  if (error) {
+    console.error('[publicProfiles] Erreur chargement commentaires :', error.message)
+    res.status(500).json({ error: 'Impossible de charger les commentaires.' })
+    return
+  }
+
+  const commentIds = (comments ?? []).map((c: any) => c.id)
+  const repliesByComment: Record<string, any[]> = {}
+
+  if (commentIds.length > 0) {
+    const { data: replies, error: replyErr } = await supabaseAdmin
+      .from('profile_comment_replies')
+      .select(`
+        id,
+        comment_id,
+        content,
+        created_at,
+        updated_at,
+        user:profiles!profile_comment_replies_user_id_fkey (
+          id,
+          full_name,
+          avatar_url,
+          is_verified,
+          account_type,
+          language
+        ),
+        admin_user:admin_users!profile_comment_replies_admin_user_id_fkey (
+          id,
+          full_name,
+          language
+        )
+      `)
+      .in('comment_id', commentIds)
+      .order('created_at', { ascending: true })
+
+    if (replyErr) {
+      console.error('[publicProfiles] Erreur chargement réponses :', replyErr.message)
+      res.status(500).json({ error: 'Impossible de charger les réponses.' })
+      return
+    }
+
+    for (const r of replies ?? []) {
+      const list = repliesByComment[r.comment_id] ?? []
+      list.push({
+        id: r.id,
+        comment_id: r.comment_id,
+        content: r.content,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        user: normalizeAuthor(r.user, r.admin_user),
+      })
+      repliesByComment[r.comment_id] = list
+    }
+  }
+
+  const formatted = (comments ?? []).map((c: any) => ({
+    id: c.id,
+    profile_id: c.profile_id,
+    content: c.content,
+    created_at: c.created_at,
+    updated_at: c.updated_at,
+    user: normalizeAuthor(c.user, c.admin_user),
+    replies: repliesByComment[c.id] ?? [],
+  }))
+
+  res.status(200).json({ comments: formatted })
 }
 
 async function addProfileComment(req: Request, res: Response): Promise<void> {
@@ -337,10 +679,12 @@ async function addProfileComment(req: Request, res: Response): Promise<void> {
     .from('profile_comments')
     .insert({
       profile_id: profileId,
+      author_type: 'user',
       user_id: auth.userId,
+      admin_user_id: null,
       content,
     })
-    .select('id, content, created_at')
+    .select('id, profile_id, content, created_at, updated_at')
     .single()
 
   if (error || !inserted) {
@@ -350,7 +694,7 @@ async function addProfileComment(req: Request, res: Response): Promise<void> {
 
   const { data: authorProfile } = await supabaseAdmin
     .from('profiles')
-    .select('id, full_name, avatar_url, is_verified, account_type')
+    .select('id, full_name, avatar_url, is_verified, account_type, language')
     .eq('id', auth.userId)
     .single()
 
@@ -358,6 +702,7 @@ async function addProfileComment(req: Request, res: Response): Promise<void> {
     comment: {
       ...inserted,
       user: authorProfile ?? null,
+      replies: [],
     },
   })
 }
@@ -381,6 +726,90 @@ async function deleteProfileComment(req: Request, res: Response): Promise<void> 
     .from('profile_comments')
     .delete()
     .eq('id', commentId)
+    .eq('author_type', 'user')
+    .eq('user_id', auth.userId)
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  res.status(200).json({ deleted: true })
+}
+
+async function addCommentReply(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise pour répondre.' })
+    return
+  }
+
+  const commentId = String(req.body?.comment_id ?? '').trim()
+  const content   = String(req.body?.content ?? '').trim()
+
+  if (!commentId) {
+    res.status(400).json({ error: 'comment_id requis.' })
+    return
+  }
+
+  if (!content || content.length > 1000) {
+    res.status(400).json({ error: 'La réponse doit contenir entre 1 et 1000 caractères.' })
+    return
+  }
+
+  const userClient = getClientForUser(auth.token)
+
+  const { data: inserted, error } = await userClient
+    .from('profile_comment_replies')
+    .insert({
+      comment_id: commentId,
+      author_type: 'user',
+      user_id: auth.userId,
+      admin_user_id: null,
+      content,
+    })
+    .select('id, comment_id, content, created_at, updated_at')
+    .single()
+
+  if (error || !inserted) {
+    res.status(400).json({ error: error?.message ?? 'Impossible d’ajouter la réponse.' })
+    return
+  }
+
+  const { data: authorProfile } = await supabaseAdmin
+    .from('profiles')
+    .select('id, full_name, avatar_url, is_verified, account_type, language')
+    .eq('id', auth.userId)
+    .single()
+
+  res.status(201).json({
+    reply: {
+      ...inserted,
+      user: authorProfile ?? null,
+    },
+  })
+}
+
+async function deleteCommentReply(req: Request, res: Response): Promise<void> {
+  const auth = await authenticateRequest(req)
+  if (!auth) {
+    res.status(401).json({ error: 'Connexion requise.' })
+    return
+  }
+
+  const replyId = String(req.body?.reply_id ?? '').trim()
+  if (!replyId) {
+    res.status(400).json({ error: 'reply_id requis.' })
+    return
+  }
+
+  const userClient = getClientForUser(auth.token)
+
+  const { error } = await userClient
+    .from('profile_comment_replies')
+    .delete()
+    .eq('id', replyId)
+    .eq('author_type', 'user')
     .eq('user_id', auth.userId)
 
   if (error) {
