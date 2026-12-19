@@ -212,10 +212,19 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   const authUser = await authenticateRequest(req)
 
+  const isSearching = searchTerms.length > 0
+  // Sans recherche : on cache les profils déjà vus. Avec recherche : on cherche dans tous les profils.
+  const useUnseenView = Boolean(authUser) && !isSearching
+
   const client = authUser ? getClientForUser(authUser.token) : supabaseAnon
   let query = client
-    .from(authUser ? 'v_public_profiles_unseen' : 'v_public_profiles')
+    .from(useUnseenView ? 'v_public_profiles_unseen' : 'v_public_profiles')
     .select('*')
+
+  // La vue complète ne retire pas le profil de l'utilisateur : on l'exclut ici
+  if (authUser && isSearching) {
+    query = query.neq('id', authUser.userId)
+  }
 
   if (category && (VALID_CATEGORIES as readonly string[]).includes(category)) {
     query = query.eq('objective_category', category)
@@ -240,17 +249,38 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   const profileIds = (profiles ?? []).map((p: any) => p.id)
   const myStarMap: Record<string, number> = {}
+  const seenProfileIds = new Set<string>()
 
   if (authUser && profileIds.length > 0) {
-    const { data: myStars } = await client
-      .from('profile_stars')
-      .select('profile_id, stars')
-      .eq('rater_type', 'user')
-      .eq('user_id', authUser.userId)
-      .in('profile_id', profileIds)
+    const queries: Promise<any>[] = [
+      client
+        .from('profile_stars')
+        .select('profile_id, stars')
+        .eq('rater_type', 'user')
+        .eq('user_id', authUser.userId)
+        .in('profile_id', profileIds),
+    ]
 
-    for (const row of myStars ?? []) {
+    if (isSearching) {
+      queries.push(
+        client
+          .from('profile_views')
+          .select('profile_id')
+          .eq('user_id', authUser.userId)
+          .in('profile_id', profileIds)
+      )
+    }
+
+    const [starsRes, viewsRes] = await Promise.all(queries)
+
+    for (const row of starsRes?.data ?? []) {
       myStarMap[row.profile_id] = row.stars
+    }
+
+    if (isSearching) {
+      for (const row of viewsRes?.data ?? []) {
+        seenProfileIds.add(row.profile_id)
+      }
     }
   }
 
@@ -258,7 +288,7 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     ...p,
     comments_count: Number(p.comments_count ?? 0),
     my_star: myStarMap[p.id] ?? null,
-    seen_by_me: false,
+    seen_by_me: isSearching ? seenProfileIds.has(p.id) : false,
   }))
 
   res.status(200).json({
@@ -413,7 +443,7 @@ async function getProfileStars(req: Request, res: Response): Promise<void> {
       .order('updated_at', { ascending: false }),
     supabaseAdmin
       .from('profiles')
-      .select('stars_avg, stars_count, stars_sum, views_count')
+      .select('stars_avg, stars_count, stars_sum, views_count, comments_count')
       .eq('id', profileId)
       .maybeSingle(),
   ])
@@ -439,6 +469,7 @@ async function getProfileStars(req: Request, res: Response): Promise<void> {
       stars_count: Number(summaryRes.data?.stars_count ?? 0),
       stars_sum: Number(summaryRes.data?.stars_sum ?? 0),
       views_count: Number(summaryRes.data?.views_count ?? 0),
+      comments_count: Number(summaryRes.data?.comments_count ?? 0),
     },
   })
 }
@@ -488,7 +519,7 @@ async function setProfileStar(req: Request, res: Response): Promise<void> {
 
     const { data: summary } = await supabaseAdmin
       .from('profiles')
-      .select('stars_avg, stars_count, stars_sum, views_count')
+      .select('stars_avg, stars_count, stars_sum, views_count, comments_count')
       .eq('id', profileId)
       .maybeSingle()
 
@@ -500,6 +531,7 @@ async function setProfileStar(req: Request, res: Response): Promise<void> {
         stars_count: Number(summary?.stars_count ?? 0),
         stars_sum: Number(summary?.stars_sum ?? 0),
         views_count: Number(summary?.views_count ?? 0),
+        comments_count: Number(summary?.comments_count ?? 0),
       },
     })
     return
@@ -524,7 +556,7 @@ async function setProfileStar(req: Request, res: Response): Promise<void> {
 
   const { data: summary } = await supabaseAdmin
     .from('profiles')
-    .select('stars_avg, stars_count, stars_sum, views_count')
+    .select('stars_avg, stars_count, stars_sum, views_count, comments_count')
     .eq('id', profileId)
     .maybeSingle()
 
@@ -536,6 +568,7 @@ async function setProfileStar(req: Request, res: Response): Promise<void> {
       stars_count: Number(summary?.stars_count ?? 0),
       stars_sum: Number(summary?.stars_sum ?? 0),
       views_count: Number(summary?.views_count ?? 0),
+      comments_count: Number(summary?.comments_count ?? 0),
     },
   })
 }
@@ -569,7 +602,7 @@ async function deleteProfileStar(req: Request, res: Response): Promise<void> {
 
   const { data: summary } = await supabaseAdmin
     .from('profiles')
-    .select('stars_avg, stars_count, stars_sum, views_count')
+    .select('stars_avg, stars_count, stars_sum, views_count, comments_count')
     .eq('id', profileId)
     .maybeSingle()
 
@@ -580,6 +613,7 @@ async function deleteProfileStar(req: Request, res: Response): Promise<void> {
       stars_count: Number(summary?.stars_count ?? 0),
       stars_sum: Number(summary?.stars_sum ?? 0),
       views_count: Number(summary?.views_count ?? 0),
+      comments_count: Number(summary?.comments_count ?? 0),
     },
   })
 }
