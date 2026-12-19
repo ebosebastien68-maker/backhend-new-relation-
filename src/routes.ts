@@ -9,6 +9,7 @@ import { handlePublicProfiles } from './handlers/publicProfiles'
 import { handleAuth } from './handlers/auth'
 import { handleProfile } from './handlers/profile'
 import { handleChat } from './handlers/chat'
+import { handleNotifications } from './handlers/notifications'
 
 const router = Router()
 
@@ -40,5 +41,7 @@ router.post('/auth', authLimiter, handleAuth)
 router.post('/profile', requireAuth, handleProfile)
 
 router.post('/chat', requireAuth, handleChat)
+
+router.post('/notifications', requireAuth, interactionLimiter, handleNotifications)
 
 export default router
