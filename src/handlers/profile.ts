@@ -1,12 +1,4 @@
-// =====================================================
-// HANDLER PROFIL UTILISATEUR + SIGNED URL AVATAR — src/handlers/profile.ts
-// Actions :
-// - get_me : récupérer son propre profil
-// - update_profile : mettre à jour nom, type de compte (public/private), objectif, description
-// - get-upload-url : générer une Signed Upload URL Supabase Storage
-// - confirm-upload : valider le path, enregistrer avatar_url (?t=timestamp) et supprimer l'ancien fichier
-// =====================================================
-
+// src/handlers/profile.ts
 import { Request, Response } from 'express'
 import { getClientForUser, supabaseAdmin } from '../config/supabase'
 
@@ -17,6 +9,8 @@ const BUCKET_NAME       = 'profile-media'
 const ALLOWED_CONTEXTS    = ['avatar'] as const
 const VALID_ACCOUNT_TYPES = ['public', 'private'] as const
 const VALID_CATEGORIES    = ['business', 'love', 'friendship'] as const
+const PROFILE_SELECT_FIELDS =
+  'id, full_name, email, account_type, objective_category, objective_description, language, is_verified, avatar_url, stars_avg, stars_count, stars_sum, views_count, created_at, updated_at'
 
 function extractAccessToken(req: Request): string {
   const authHeader = req.headers.authorization
@@ -63,7 +57,7 @@ async function getMyProfile(req: Request, res: Response): Promise<void> {
 
   const { data, error } = await userClient
     .from('profiles')
-    .select('id, full_name, email, account_type, objective_category, objective_description, is_verified, avatar_url, created_at, updated_at')
+    .select(PROFILE_SELECT_FIELDS)
     .eq('id', userId)
     .single()
 
@@ -82,6 +76,7 @@ async function updateMyProfile(req: Request, res: Response): Promise<void> {
   const accountType          = String(req.body?.account_type ?? 'private')
   const objectiveCategory    = String(req.body?.objective_category ?? '').trim()
   const objectiveDescription = String(req.body?.objective_description ?? '').trim()
+  const rawLanguage          = req.body?.language !== undefined ? String(req.body.language).trim() : undefined
 
   if (!fullName || fullName.length < 2) {
     res.status(400).json({ error: 'Le nom complet doit contenir au moins 2 caractères.' })
@@ -104,20 +99,29 @@ async function updateMyProfile(req: Request, res: Response): Promise<void> {
     }
   }
 
+  if (rawLanguage !== undefined && (rawLanguage.length < 2 || rawLanguage.length > 10)) {
+    res.status(400).json({ error: 'La langue doit contenir entre 2 et 10 caractères (ex: fr, en, fr-FR).' })
+    return
+  }
+
   const userClient = getClientForUser(token)
 
-  const payload = {
+  const payload: Record<string, any> = {
     full_name:             fullName,
     account_type:          accountType,
     objective_category:    accountType === 'public' ? objectiveCategory : null,
     objective_description: accountType === 'public' ? objectiveDescription : null,
   }
 
+  if (rawLanguage !== undefined) {
+    payload.language = rawLanguage
+  }
+
   const { data, error } = await userClient
     .from('profiles')
     .update(payload)
     .eq('id', userId)
-    .select('id, full_name, email, account_type, objective_category, objective_description, is_verified, avatar_url, created_at, updated_at')
+    .select(PROFILE_SELECT_FIELDS)
     .single()
 
   if (error || !data) {
@@ -131,9 +135,6 @@ async function updateMyProfile(req: Request, res: Response): Promise<void> {
   })
 }
 
-// =====================================================
-// ÉTAPE 1 : GÉNÉRER UNE SIGNED UPLOAD URL SUPABASE
-// =====================================================
 async function getSignedUploadUrl(req: Request, res: Response): Promise<void> {
   const userId  = String(req.body?.user_id ?? '')
   const token   = extractAccessToken(req)
@@ -180,9 +181,6 @@ async function getSignedUploadUrl(req: Request, res: Response): Promise<void> {
   })
 }
 
-// =====================================================
-// ÉTAPE 3 : VALIDER LE PATH, ENREGISTRER EN BASE & SUPPRIMER L'ANCIEN FICHIER
-// =====================================================
 async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
   const userId  = String(req.body?.user_id ?? '')
   const token   = extractAccessToken(req)
@@ -194,7 +192,6 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
     return
   }
 
-  // Validation stricte du préfixe utilisateur/contexte + suffixe numérique (timestamp)
   const expectedPrefix = `${userId}/${context}/`
   const escapedPrefix  = expectedPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const validPathRegex = new RegExp(`^${escapedPrefix}\\d+$`)
@@ -206,7 +203,6 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
 
   const userClient = getClientForUser(token)
 
-  // Lecture de l'ancienne image avant mise à jour
   const { data: currentProfile, error: readErr } = await userClient
     .from('profiles')
     .select('avatar_url')
@@ -221,12 +217,11 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
   const oldObjectPath = extractStoragePathFromPublicUrl(currentProfile?.avatar_url ?? null)
   const cacheBustedPublicUrl = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET_NAME}/${path}?t=${Date.now()}`
 
-  // Mise à jour uniquement de la colonne avatar_url
   const { data: updatedProfile, error: updateErr } = await userClient
     .from('profiles')
     .update({ avatar_url: cacheBustedPublicUrl })
     .eq('id', userId)
-    .select('id, full_name, email, account_type, objective_category, objective_description, is_verified, avatar_url, created_at, updated_at')
+    .select(PROFILE_SELECT_FIELDS)
     .single()
 
   if (updateErr || !updatedProfile) {
@@ -234,7 +229,6 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
     return
   }
 
-  // Suppression best-effort de l'ancien fichier dans Storage (uniquement si préfixé par userId/)
   if (oldObjectPath && oldObjectPath !== path && oldObjectPath.startsWith(`${userId}/`)) {
     await supabaseAdmin.storage
       .from(BUCKET_NAME)
