@@ -60,6 +60,96 @@ function normalizeAuthor(userObj: any, adminObj: any) {
   }
 }
 
+async function fetchCommentsWithReplies(profileId: string) {
+  const { data: comments, error } = await supabaseAdmin
+    .from('profile_comments')
+    .select(`
+      id,
+      profile_id,
+      content,
+      created_at,
+      updated_at,
+      user:profiles!profile_comments_user_id_fkey (
+        id,
+        full_name,
+        avatar_url,
+        is_verified,
+        account_type,
+        language
+      ),
+      admin_user:admin_users!profile_comments_admin_user_id_fkey (
+        id,
+        full_name,
+        language
+      )
+    `)
+    .eq('profile_id', profileId)
+    .order('created_at', { ascending: true })
+
+  if (error) {
+    return { comments: null, error }
+  }
+
+  const commentIds = (comments ?? []).map((c: any) => c.id)
+  const repliesByComment: Record<string, any[]> = {}
+
+  if (commentIds.length > 0) {
+    const { data: replies, error: replyErr } = await supabaseAdmin
+      .from('profile_comment_replies')
+      .select(`
+        id,
+        comment_id,
+        content,
+        created_at,
+        updated_at,
+        user:profiles!profile_comment_replies_user_id_fkey (
+          id,
+          full_name,
+          avatar_url,
+          is_verified,
+          account_type,
+          language
+        ),
+        admin_user:admin_users!profile_comment_replies_admin_user_id_fkey (
+          id,
+          full_name,
+          language
+        )
+      `)
+      .in('comment_id', commentIds)
+      .order('created_at', { ascending: true })
+
+    if (replyErr) {
+      return { comments: null, error: replyErr }
+    }
+
+    for (const r of replies ?? []) {
+      const list = repliesByComment[r.comment_id] ?? []
+      list.push({
+        id: r.id,
+        comment_id: r.comment_id,
+        content: r.content,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        user: normalizeAuthor(r.user, r.admin_user),
+      })
+      repliesByComment[r.comment_id] = list
+    }
+  }
+
+  const formatted = (comments ?? []).map((c: any) => ({
+    id: c.id,
+    profile_id: c.profile_id,
+    content: c.content,
+    created_at: c.created_at,
+    updated_at: c.updated_at,
+    user: normalizeAuthor(c.user, c.admin_user),
+    replies: repliesByComment[c.id] ?? [],
+  }))
+
+  return { comments: formatted, error: null }
+}
+
 export async function handlePublicProfiles(req: Request, res: Response): Promise<void> {
   const action = String(req.body?.action || req.query?.action || 'list')
 
@@ -122,27 +212,10 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   const authUser = await authenticateRequest(req)
 
-  let seenProfileIds: string[] = []
-
-  if (authUser) {
-    const userClient = getClientForUser(authUser.token)
-    const { data: seenRows, error: seenError } = await userClient
-      .from('profile_views')
-      .select('profile_id')
-      .eq('user_id', authUser.userId)
-
-    if (seenError) {
-      console.error('[publicProfiles] Erreur chargement profils vus :', seenError.message)
-      res.status(500).json({ error: 'Impossible de charger les profils vus.' })
-      return
-    }
-
-    seenProfileIds = (seenRows ?? []).map((row: any) => row.profile_id)
-  }
-
-  let query = supabaseAnon
-    .from('v_public_profiles')
-    .select('*', { count: 'exact' })
+  const client = authUser ? getClientForUser(authUser.token) : supabaseAnon
+  let query = client
+    .from(authUser ? 'v_public_profiles_unseen' : 'v_public_profiles')
+    .select('*')
 
   if (category && (VALID_CATEGORIES as readonly string[]).includes(category)) {
     query = query.eq('objective_category', category)
@@ -152,16 +225,12 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
     query = query.ilike('full_name', `%${term}%`)
   }
 
-  if (authUser) {
-    query = query.neq('id', authUser.userId)
-
-    if (seenProfileIds.length > 0) {
-      const formattedIds = seenProfileIds.map((id) => `"${id}"`).join(',')
-      query = query.not('id', 'in', `(${formattedIds})`)
-    }
-  }
-
-  const { data: profiles, count, error } = await query.range(offset, offset + limit - 1)
+  const { data: profiles, error } = await query
+    .order('rank_bucket', { ascending: true })
+    .order('display_rank', { ascending: true })
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(offset, offset + limit - 1)
 
   if (error) {
     console.error('[publicProfiles] Erreur chargement profils :', error.message)
@@ -173,9 +242,7 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
   const myStarMap: Record<string, number> = {}
 
   if (authUser && profileIds.length > 0) {
-    const userClient = getClientForUser(authUser.token)
-
-    const { data: myStars } = await userClient
+    const { data: myStars } = await client
       .from('profile_stars')
       .select('profile_id, stars')
       .eq('rater_type', 'user')
@@ -189,15 +256,14 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
 
   const result = (profiles ?? []).map((p: any) => ({
     ...p,
-    comments: Array.isArray(p.comments) ? p.comments : [],
-    comments_count: Number(p.comments_count ?? (Array.isArray(p.comments) ? p.comments.length : 0)),
+    comments_count: Number(p.comments_count ?? 0),
     my_star: myStarMap[p.id] ?? null,
     seen_by_me: false,
   }))
 
   res.status(200).json({
     profiles: result,
-    total: count ?? result.length,
+    total: result.length,
     limit,
     offset,
   })
@@ -249,11 +315,20 @@ async function getPublicProfileBySlug(req: Request, res: Response): Promise<void
     seenByMe = Boolean(viewRes.data?.id)
   }
 
+  const { comments, error: commentsError } = await fetchCommentsWithReplies(data.id)
+  if (commentsError) {
+    console.error('[publicProfiles] Erreur chargement commentaires profil :', commentsError.message)
+    res.status(500).json({ error: 'Impossible de charger les commentaires du profil.' })
+    return
+  }
+
+  const resolvedComments = comments ?? []
+
   res.status(200).json({
     profile: {
       ...data,
-      comments: Array.isArray(data.comments) ? data.comments : [],
-      comments_count: Number(data.comments_count ?? (Array.isArray(data.comments) ? data.comments.length : 0)),
+      comments: resolvedComments,
+      comments_count: Number(data.comments_count ?? resolvedComments.length),
       my_star: myStar,
       seen_by_me: seenByMe,
     },
@@ -560,97 +635,14 @@ async function listProfileComments(req: Request, res: Response): Promise<void> {
     return
   }
 
-  const { data: comments, error } = await supabaseAdmin
-    .from('profile_comments')
-    .select(`
-      id,
-      profile_id,
-      content,
-      created_at,
-      updated_at,
-      user:profiles!profile_comments_user_id_fkey (
-        id,
-        full_name,
-        avatar_url,
-        is_verified,
-        account_type,
-        language
-      ),
-      admin_user:admin_users!profile_comments_admin_user_id_fkey (
-        id,
-        full_name,
-        language
-      )
-    `)
-    .eq('profile_id', profileId)
-    .order('created_at', { ascending: true })
-
+  const { comments, error } = await fetchCommentsWithReplies(profileId)
   if (error) {
     console.error('[publicProfiles] Erreur chargement commentaires :', error.message)
     res.status(500).json({ error: 'Impossible de charger les commentaires.' })
     return
   }
 
-  const commentIds = (comments ?? []).map((c: any) => c.id)
-  const repliesByComment: Record<string, any[]> = {}
-
-  if (commentIds.length > 0) {
-    const { data: replies, error: replyErr } = await supabaseAdmin
-      .from('profile_comment_replies')
-      .select(`
-        id,
-        comment_id,
-        content,
-        created_at,
-        updated_at,
-        user:profiles!profile_comment_replies_user_id_fkey (
-          id,
-          full_name,
-          avatar_url,
-          is_verified,
-          account_type,
-          language
-        ),
-        admin_user:admin_users!profile_comment_replies_admin_user_id_fkey (
-          id,
-          full_name,
-          language
-        )
-      `)
-      .in('comment_id', commentIds)
-      .order('created_at', { ascending: true })
-
-    if (replyErr) {
-      console.error('[publicProfiles] Erreur chargement réponses :', replyErr.message)
-      res.status(500).json({ error: 'Impossible de charger les réponses.' })
-      return
-    }
-
-    for (const r of replies ?? []) {
-      const list = repliesByComment[r.comment_id] ?? []
-      list.push({
-        id: r.id,
-        comment_id: r.comment_id,
-        content: r.content,
-        created_at: r.created_at,
-        updated_at: r.updated_at,
-        user: normalizeAuthor(r.user, r.admin_user),
-      })
-      repliesByComment[r.comment_id] = list
-    }
-  }
-
-  const formatted = (comments ?? []).map((c: any) => ({
-    id: c.id,
-    profile_id: c.profile_id,
-    content: c.content,
-    created_at: c.created_at,
-    updated_at: c.updated_at,
-    user: normalizeAuthor(c.user, c.admin_user),
-    replies: repliesByComment[c.id] ?? [],
-  }))
-
-  res.status(200).json({ comments: formatted })
+  res.status(200).json({ comments: comments ?? [] })
 }
 
 async function addProfileComment(req: Request, res: Response): Promise<void> {
