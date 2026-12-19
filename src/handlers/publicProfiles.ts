@@ -252,26 +252,22 @@ async function listOrderedPublicProfiles(req: Request, res: Response): Promise<v
   const seenProfileIds = new Set<string>()
 
   if (authUser && profileIds.length > 0) {
-    const queries: Promise<any>[] = [
-      client
-        .from('profile_stars')
-        .select('profile_id, stars')
-        .eq('rater_type', 'user')
-        .eq('user_id', authUser.userId)
-        .in('profile_id', profileIds),
-    ]
+    const starsPromise = client
+      .from('profile_stars')
+      .select('profile_id, stars')
+      .eq('rater_type', 'user')
+      .eq('user_id', authUser.userId)
+      .in('profile_id', profileIds)
 
-    if (isSearching) {
-      queries.push(
-        client
+    const viewsPromise = isSearching
+      ? client
           .from('profile_views')
           .select('profile_id')
           .eq('user_id', authUser.userId)
           .in('profile_id', profileIds)
-      )
-    }
+      : Promise.resolve({ data: [], error: null })
 
-    const [starsRes, viewsRes] = await Promise.all(queries)
+    const [starsRes, viewsRes] = await Promise.all([starsPromise, viewsPromise])
 
     for (const row of starsRes?.data ?? []) {
       myStarMap[row.profile_id] = row.stars
