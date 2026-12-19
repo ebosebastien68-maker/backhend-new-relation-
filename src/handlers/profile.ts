@@ -10,7 +10,7 @@ const ALLOWED_CONTEXTS    = ['avatar'] as const
 const VALID_ACCOUNT_TYPES = ['public', 'private'] as const
 const VALID_CATEGORIES    = ['business', 'love', 'friendship'] as const
 const PROFILE_SELECT_FIELDS =
-  'id, full_name, email, account_type, objective_category, objective_description, language, is_verified, avatar_url, stars_avg, stars_count, stars_sum, views_count, created_at, updated_at'
+  'id, full_name, email, account_type, objective_category, objective_description, language, is_verified, avatar_url, stars_avg, stars_count, stars_sum, views_count, comments_count, created_at, updated_at'
 
 function extractAccessToken(req: Request): string {
   const authHeader = req.headers.authorization
