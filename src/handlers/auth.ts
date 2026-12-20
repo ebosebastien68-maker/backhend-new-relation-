@@ -1,6 +1,6 @@
 // =====================================================
 // HANDLER AUTHENTIFICATION — src/handlers/auth.ts
-// Actions : register, resend_confirmation, login, forgot_password
+// Actions : register, resend_confirmation, login, forgot_password, me
 // =====================================================
 
 import { Request, Response } from 'express'
@@ -8,7 +8,23 @@ import { createAnonClient, supabaseAdmin } from '../config/supabase'
 
 const VALID_ACCOUNT_TYPES = ['public', 'private'] as const
 const VALID_CATEGORIES    = ['business', 'love', 'friendship'] as const
+const VALID_LANGUAGES     = ['fr', 'en', 'es', 'pt'] as const
+const DEFAULT_LANGUAGE    = 'fr'
 const EMAIL_REGEX         = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+// Accepte « fr », « en-US », « PT »... et retombe sur le français si la langue n'est pas gérée
+function normalizeLanguage(value: unknown): string {
+  const lang = String(value ?? '').trim().toLowerCase().slice(0, 2)
+  return (VALID_LANGUAGES as readonly string[]).includes(lang) ? lang : DEFAULT_LANGUAGE
+}
+
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.split(' ')[1]
+  }
+  return typeof req.body?.access_token === 'string' ? req.body.access_token : null
+}
 
 export async function handleAuth(req: Request, res: Response): Promise<void> {
   const { action } = req.body ?? {}
@@ -26,6 +42,9 @@ export async function handleAuth(req: Request, res: Response): Promise<void> {
     case 'forgot_password':
       await forgotPassword(req, res)
       return
+    case 'me':
+      await getMe(req, res)
+      return
     default:
       res.status(400).json({ error: 'Action authentification invalide.' })
   }
@@ -38,6 +57,7 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   const accountType          = String(req.body?.account_type ?? 'private')
   const objectiveCategory    = String(req.body?.objective_category ?? '').trim()
   const objectiveDescription = String(req.body?.objective_description ?? '').trim()
+  const language             = normalizeLanguage(req.body?.language)
   const redirectTo           = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
     ? req.body.redirect_to.trim()
     : undefined
@@ -85,6 +105,7 @@ async function registerUser(req: Request, res: Response): Promise<void> {
         account_type:          accountType,
         objective_category:    accountType === 'public' ? objectiveCategory : '',
         objective_description: accountType === 'public' ? objectiveDescription : '',
+        language,
       },
     },
   })
@@ -97,6 +118,19 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
     res.status(409).json({ error: 'Un compte existe déjà avec cette adresse email.' })
     return
+  }
+
+  // Enregistre la langue de départ sur le profil (le profil est créé à l'inscription).
+  // Une erreur ici ne bloque pas l'inscription : la langue pourra être changée dans « Mon profil ».
+  if (data.user?.id) {
+    const { error: languageError } = await supabaseAdmin
+      .from('profiles')
+      .update({ language })
+      .eq('id', data.user.id)
+
+    if (languageError) {
+      console.error('[auth] Langue du profil non enregistrée :', languageError.message)
+    }
   }
 
   res.status(201).json({
@@ -154,6 +188,7 @@ async function loginUser(req: Request, res: Response): Promise<void> {
     return
   }
 
+  // select('*') renvoie aussi la langue du compte (profile.language)
   const { data: profile } = await supabaseAdmin
     .from('profiles')
     .select('*')
@@ -193,5 +228,32 @@ async function forgotPassword(req: Request, res: Response): Promise<void> {
 
   res.status(200).json({
     message: 'Un email de réinitialisation du mot de passe a été envoyé à votre adresse.',
+  })
+}
+
+// Vérifie la session d'un utilisateur déjà connecté et renvoie son profil à jour
+// (avec sa langue) : utilisé par l'application à l'ouverture.
+async function getMe(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req)
+  if (!token) {
+    res.status(401).json({ error: 'Session manquante.' })
+    return
+  }
+
+  const { data, error } = await supabaseAdmin.auth.getUser(token)
+  if (error || !data?.user) {
+    res.status(401).json({ error: 'Session invalide ou expirée.' })
+    return
+  }
+
+  const { data: profile } = await supabaseAdmin
+    .from('profiles')
+    .select('*')
+    .eq('id', data.user.id)
+    .single()
+
+  res.status(200).json({
+    user: data.user,
+    profile: profile ?? null,
   })
 }
