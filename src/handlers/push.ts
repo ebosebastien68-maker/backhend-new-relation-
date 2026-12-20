@@ -1,51 +1,24 @@
-// =====================================================
-// HANDLER PUSH — src/handlers/push.ts
-// =====================================================
-
+// src/handlers/push.ts
 import { Request, Response } from 'express'
 import crypto from 'crypto'
 import webpush from 'web-push'
-import { createClient } from '@supabase/supabase-js'
+import { supabaseAdmin } from '../config/supabase'
 
-const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || ''
-const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || ''
-const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@contact-me-buisness.world'
+const VAPID_PUBLIC_KEY   = process.env.VAPID_PUBLIC_KEY || ''
+const VAPID_PRIVATE_KEY  = process.env.VAPID_PRIVATE_KEY || ''
+const VAPID_SUBJECT      = process.env.VAPID_SUBJECT || 'mailto:admin@contact-me-buisness.world'
 const PUSH_WEBHOOK_SECRET = process.env.PUSH_WEBHOOK_SECRET || ''
 
 if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY)
 }
 
-function getUserClient(req: Request) {
-  const authHeader = req.headers.authorization || ''
-  return createClient(
-    process.env.SUPABASE_URL!,
-    process.env.SUPABASE_ANON_KEY!,
-    {
-      global: {
-        headers: {
-          Authorization: authHeader,
-        },
-      },
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    }
-  )
-}
-
-function getAdminClient() {
-  return createClient(
-    process.env.SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    }
-  )
+function extractBearerToken(req: Request): string | null {
+  const authHeader = req.headers.authorization
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.split(' ')[1]
+  }
+  return null
 }
 
 function isValidSecret(received: string | undefined, expected: string): boolean {
@@ -56,48 +29,60 @@ function isValidSecret(received: string | undefined, expected: string): boolean 
   return crypto.timingSafeEqual(bufA, bufB)
 }
 
-export async function handlePushSubscribe(req: Request, res: Response) {
+// =====================================================
+// Abonnement / désabonnement d'un appareil (appelé par l'application)
+// =====================================================
+export async function handlePushSubscribe(req: Request, res: Response): Promise<void> {
   const { action, subscription, user_agent } = req.body || {}
-  const supabase = getUserClient(req)
 
   try {
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser()
-
-    if (authError || !user) {
-      return res.status(401).json({ error: 'Non authentifié.' })
+    const token = extractBearerToken(req)
+    if (!token) {
+      res.status(401).json({ error: 'Non authentifié.' })
+      return
     }
+
+    const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(token)
+    if (authError || !authData?.user) {
+      res.status(401).json({ error: 'Non authentifié.' })
+      return
+    }
+    const user = authData.user
 
     if (action === 'unsubscribe') {
       const endpoint = subscription?.endpoint || req.body?.endpoint
       if (!endpoint || typeof endpoint !== 'string') {
-        return res.status(400).json({ error: 'endpoint requis.' })
+        res.status(400).json({ error: 'endpoint requis.' })
+        return
       }
 
-      const { error } = await supabase
+      const { error } = await supabaseAdmin
         .from('push_subscriptions')
         .delete()
         .eq('endpoint', endpoint)
         .eq('user_id', user.id)
 
       if (error) {
-        return res.status(400).json({ error: error.message })
+        res.status(400).json({ error: error.message })
+        return
       }
 
-      return res.status(200).json({ success: true })
+      res.status(200).json({ success: true })
+      return
     }
 
     const endpoint = subscription?.endpoint
-    const p256dh = subscription?.keys?.p256dh
-    const auth = subscription?.keys?.auth
+    const p256dh   = subscription?.keys?.p256dh
+    const auth     = subscription?.keys?.auth
 
     if (!endpoint || !p256dh || !auth) {
-      return res.status(400).json({ error: 'Abonnement Web Push invalide.' })
+      res.status(400).json({ error: 'Abonnement Web Push invalide.' })
+      return
     }
 
-    const { error } = await supabase.from('push_subscriptions').upsert(
+    // Un appareil (endpoint) appartient à un seul compte : si quelqu'un d'autre
+    // se connecte sur le même navigateur, l'abonnement lui est réattribué.
+    const { error } = await supabaseAdmin.from('push_subscriptions').upsert(
       {
         user_id: user.id,
         endpoint,
@@ -110,26 +95,32 @@ export async function handlePushSubscribe(req: Request, res: Response) {
     )
 
     if (error) {
-      return res.status(400).json({ error: error.message })
+      res.status(400).json({ error: error.message })
+      return
     }
 
-    return res.status(200).json({ success: true })
+    res.status(200).json({ success: true })
   } catch (err: any) {
-    return res.status(500).json({
+    res.status(500).json({
       error: err?.message || 'Erreur serveur lors de l’enregistrement Web Push.',
     })
   }
 }
 
-export async function handleInternalPush(req: Request, res: Response) {
+// =====================================================
+// Envoi d'une notification push (appelé par le webhook Supabase)
+// =====================================================
+export async function handleInternalPush(req: Request, res: Response): Promise<void> {
   const receivedSecret = req.headers['x-webhook-secret'] as string | undefined
 
   if (!isValidSecret(receivedSecret, PUSH_WEBHOOK_SECRET)) {
-    return res.status(401).json({ error: 'Clé webhook invalide.' })
+    res.status(401).json({ error: 'Clé webhook invalide.' })
+    return
   }
 
   if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
-    return res.status(500).json({ error: 'Clés VAPID non configurées.' })
+    res.status(500).json({ error: 'Clés VAPID non configurées.' })
+    return
   }
 
   const {
@@ -142,9 +133,7 @@ export async function handleInternalPush(req: Request, res: Response) {
   } = req.body || {}
 
   try {
-    const admin = getAdminClient()
-
-    let query = admin
+    let query = supabaseAdmin
       .from('push_subscriptions')
       .select('id, endpoint, p256dh, auth')
 
@@ -155,11 +144,13 @@ export async function handleInternalPush(req: Request, res: Response) {
     const { data: subscriptions, error } = await query
 
     if (error) {
-      return res.status(400).json({ error: error.message })
+      res.status(400).json({ error: error.message })
+      return
     }
 
     if (!subscriptions || subscriptions.length === 0) {
-      return res.status(200).json({ sent: 0, removed: 0 })
+      res.status(200).json({ sent: 0, removed: 0 })
+      return
     }
 
     const url =
@@ -169,7 +160,7 @@ export async function handleInternalPush(req: Request, res: Response) {
 
     const payload = JSON.stringify({
       id: id || null,
-      title: title || 'Nouvelle notification',
+      title: title || 'MEET',
       body: body || '',
       category: category || 'system',
       reference_id: reference_id || null,
@@ -202,12 +193,12 @@ export async function handleInternalPush(req: Request, res: Response) {
     )
 
     if (expiredIds.length > 0) {
-      await admin.from('push_subscriptions').delete().in('id', expiredIds)
+      await supabaseAdmin.from('push_subscriptions').delete().in('id', expiredIds)
     }
 
-    return res.status(200).json({ sent, removed: expiredIds.length })
+    res.status(200).json({ sent, removed: expiredIds.length })
   } catch (err: any) {
-    return res.status(500).json({
+    res.status(500).json({
       error: err?.message || 'Erreur lors de l’envoi des notifications push.',
     })
   }
