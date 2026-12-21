@@ -6,9 +6,11 @@ const SUPABASE_URL      = process.env.SUPABASE_URL!
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY!
 const BUCKET_NAME       = 'profile-media'
 
-const ALLOWED_CONTEXTS    = ['avatar'] as const
-const VALID_ACCOUNT_TYPES = ['public', 'private'] as const
-const VALID_CATEGORIES    = ['business', 'love', 'friendship'] as const
+const ALLOWED_CONTEXTS          = ['avatar'] as const
+const VALID_ACCOUNT_TYPES       = ['public', 'private'] as const
+const VALID_CATEGORIES          = ['business', 'love', 'friendship'] as const
+const MAX_PENDING_ANNOUNCEMENTS = 5
+
 const PROFILE_SELECT_FIELDS =
   'id, full_name, email, account_type, objective_category, objective_description, language, is_verified, avatar_url, slug, stars_avg, stars_count, stars_sum, views_count, comments_count, created_at, updated_at'
 
@@ -45,13 +47,31 @@ export async function handleProfile(req: Request, res: Response): Promise<void> 
     case 'confirm-upload':
       await confirmAvatarUpload(req, res)
       return
+    case 'create_pending_announcement':
+      await createPendingAnnouncement(req, res)
+      return
+    case 'list_my_pending_announcements':
+      await listMyPendingAnnouncements(req, res)
+      return
+    case 'delete_my_pending_announcement':
+      await deleteMyPendingAnnouncement(req, res)
+      return
+    case 'list_my_announcements':
+      await listMyAnnouncements(req, res)
+      return
+    case 'get_my_comments':
+      await getMyComments(req, res)
+      return
+    case 'get_my_stars':
+      await getMyStars(req, res)
+      return
     default:
       res.status(400).json({ error: 'Action profil invalide.' })
   }
 }
 
 async function getMyProfile(req: Request, res: Response): Promise<void> {
-  const userId = String(req.body?.user_id ?? '')
+  const userId = String(req.body?.user_id ?? '').trim()
   const token  = extractAccessToken(req)
   const userClient = getClientForUser(token)
 
@@ -70,7 +90,7 @@ async function getMyProfile(req: Request, res: Response): Promise<void> {
 }
 
 async function updateMyProfile(req: Request, res: Response): Promise<void> {
-  const userId               = String(req.body?.user_id ?? '')
+  const userId               = String(req.body?.user_id ?? '').trim()
   const token                = extractAccessToken(req)
   const fullName             = String(req.body?.full_name ?? '').trim()
   const accountType          = String(req.body?.account_type ?? 'private')
@@ -136,7 +156,7 @@ async function updateMyProfile(req: Request, res: Response): Promise<void> {
 }
 
 async function getSignedUploadUrl(req: Request, res: Response): Promise<void> {
-  const userId  = String(req.body?.user_id ?? '')
+  const userId  = String(req.body?.user_id ?? '').trim()
   const token   = extractAccessToken(req)
   const context = String(req.body?.context ?? 'avatar').trim()
 
@@ -182,7 +202,7 @@ async function getSignedUploadUrl(req: Request, res: Response): Promise<void> {
 }
 
 async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
-  const userId  = String(req.body?.user_id ?? '')
+  const userId  = String(req.body?.user_id ?? '').trim()
   const token   = extractAccessToken(req)
   const context = String(req.body?.context ?? 'avatar').trim()
   const path    = String(req.body?.path ?? '').trim()
@@ -239,5 +259,231 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
   res.status(200).json({
     public_url: cacheBustedPublicUrl,
     profile: updatedProfile,
+  })
+}
+
+async function createPendingAnnouncement(req: Request, res: Response): Promise<void> {
+  const userId  = String(req.body?.user_id ?? '').trim()
+  const token   = extractAccessToken(req)
+  const title   = String(req.body?.title ?? '').trim()
+  const content = String(req.body?.content ?? '').trim()
+
+  if (!userId) {
+    res.status(401).json({ error: 'Utilisateur non authentifié.' })
+    return
+  }
+
+  if (!title || title.length < 3) {
+    res.status(400).json({ error: 'Le titre doit contenir au moins 3 caractères.' })
+    return
+  }
+
+  if (!content || content.length < 5) {
+    res.status(400).json({ error: 'Le contenu doit contenir au moins 5 caractères.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const { count, error: countErr } = await userClient
+    .from('announcements_pending')
+    .select('id', { count: 'exact', head: true })
+    .eq('profile_id', userId)
+
+  if (countErr) {
+    res.status(400).json({ error: countErr.message })
+    return
+  }
+
+  if ((count ?? 0) >= MAX_PENDING_ANNOUNCEMENTS) {
+    res.status(400).json({
+      error: `Vous avez déjà atteint la limite de ${MAX_PENDING_ANNOUNCEMENTS} annonces provisoires en attente.`,
+    })
+    return
+  }
+
+  const image_urls = Array.isArray(req.body?.image_urls)
+    ? req.body.image_urls.filter((u: any) => typeof u === 'string' && u.trim()).map((u: string) => u.trim())
+    : []
+  const video_urls = Array.isArray(req.body?.video_urls)
+    ? req.body.video_urls.filter((u: any) => typeof u === 'string' && u.trim()).map((u: string) => u.trim())
+    : []
+  const link_url =
+    typeof req.body?.link_url === 'string' && req.body.link_url.trim()
+      ? req.body.link_url.trim()
+      : null
+  const link_title =
+    typeof req.body?.link_title === 'string' && req.body.link_title.trim()
+      ? req.body.link_title.trim()
+      : null
+
+  const { data, error } = await userClient
+    .from('announcements_pending')
+    .insert({
+      profile_id: userId,
+      title,
+      content,
+      image_urls,
+      video_urls,
+      link_url,
+      link_title,
+    })
+    .select('*')
+    .single()
+
+  if (error || !data) {
+    res.status(400).json({ error: error?.message ?? 'Impossible de créer l’annonce provisoire.' })
+    return
+  }
+
+  res.status(201).json({
+    message: 'Annonce provisoire créée avec succès.',
+    pending_announcement: data,
+  })
+}
+
+async function listMyPendingAnnouncements(req: Request, res: Response): Promise<void> {
+  const userId = String(req.body?.user_id ?? '').trim()
+  const token  = extractAccessToken(req)
+
+  if (!userId) {
+    res.status(401).json({ error: 'Utilisateur non authentifié.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const { data, error } = await userClient
+    .from('announcements_pending')
+    .select('*')
+    .eq('profile_id', userId)
+    .order('created_at', { ascending: false })
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  res.status(200).json({
+    pending_announcements: data || [],
+    count: (data || []).length,
+    max: MAX_PENDING_ANNOUNCEMENTS,
+  })
+}
+
+async function deleteMyPendingAnnouncement(req: Request, res: Response): Promise<void> {
+  const userId    = String(req.body?.user_id ?? '').trim()
+  const token     = extractAccessToken(req)
+  const pendingId = String(req.body?.pending_id ?? '').trim()
+
+  if (!userId || !pendingId) {
+    res.status(400).json({ error: 'user_id et pending_id requis.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const { error } = await userClient
+    .from('announcements_pending')
+    .delete()
+    .eq('id', pendingId)
+    .eq('profile_id', userId)
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  res.status(200).json({ ok: true })
+}
+
+async function listMyAnnouncements(req: Request, res: Response): Promise<void> {
+  const userId = String(req.body?.user_id ?? '').trim()
+  const token  = extractAccessToken(req)
+
+  if (!userId) {
+    res.status(401).json({ error: 'Utilisateur non authentifié.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const { data, error } = await userClient
+    .from('v_announcements')
+    .select('*')
+    .eq('profile_id', userId)
+    .order('created_at', { ascending: false })
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  const announcements = (data ?? []).map((a: any) => ({
+    ...a,
+    likes_count: Number(a.likes_count ?? 0),
+    comments_count: Number(a.comments_count ?? 0),
+    liked_by_me: Boolean(a.liked_by_me ?? false),
+  }))
+
+  res.status(200).json({ announcements, total: announcements.length })
+}
+
+async function getMyComments(req: Request, res: Response): Promise<void> {
+  const userId = String(req.body?.user_id ?? '').trim()
+  const token  = extractAccessToken(req)
+
+  if (!userId) {
+    res.status(401).json({ error: 'Utilisateur non authentifié.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const { data, error } = await userClient
+    .rpc('get_profile_comments', { p_profile_id: userId })
+
+  if (error) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+
+  res.status(200).json({ comments: Array.isArray(data) ? data : [] })
+}
+
+async function getMyStars(req: Request, res: Response): Promise<void> {
+  const userId = String(req.body?.user_id ?? '').trim()
+  const token  = extractAccessToken(req)
+
+  if (!userId) {
+    res.status(401).json({ error: 'Utilisateur non authentifié.' })
+    return
+  }
+
+  const userClient = getClientForUser(token)
+
+  const [starsRes, summaryRes] = await Promise.all([
+    userClient.rpc('get_profile_stars', { p_profile_id: userId }),
+    userClient
+      .from('profiles')
+      .select('stars_avg, stars_count, stars_sum, views_count, comments_count')
+      .eq('id', userId)
+      .maybeSingle(),
+  ])
+
+  if (starsRes.error) {
+    res.status(400).json({ error: starsRes.error.message })
+    return
+  }
+
+  res.status(200).json({
+    stars: Array.isArray(starsRes.data) ? starsRes.data : [],
+    summary: {
+      stars_avg: Number(summaryRes.data?.stars_avg ?? 0),
+      stars_count: Number(summaryRes.data?.stars_count ?? 0),
+      stars_sum: Number(summaryRes.data?.stars_sum ?? 0),
+      views_count: Number(summaryRes.data?.views_count ?? 0),
+      comments_count: Number(summaryRes.data?.comments_count ?? 0),
+    },
   })
 }
