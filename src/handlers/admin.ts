@@ -27,7 +27,9 @@ function isAdminAuthorized(req: Request): boolean {
 
 async function resolveAdminAuthorIds(body: any): Promise<string[]> {
   if (Array.isArray(body.admin_ids) && body.admin_ids.length > 0) {
-    return Array.from(new Set(body.admin_ids.filter((id: any) => typeof id === 'string' && id.trim())));
+    return Array.from(
+      new Set(body.admin_ids.filter((id: any) => typeof id === 'string' && id.trim()))
+    );
   }
 
   if (Array.isArray(body.full_names) && body.full_names.length > 0) {
@@ -99,16 +101,18 @@ export async function handleAdmin(req: Request, res: Response) {
       }
 
       const language = String(body.language || 'fr').trim() || 'fr';
+      const is_verified = Boolean(body.is_verified);
 
       const rows = names.map((full_name) => ({
         full_name,
         language,
+        is_verified,
       }));
 
       const { data, error } = await supabaseAdmin
         .from('admin_users')
         .insert(rows)
-        .select('id, full_name, language, created_at');
+        .select('id, full_name, language, is_verified, created_at');
 
       if (error) {
         console.error('[ADMIN] create_admin_accounts error:', error);
@@ -124,7 +128,7 @@ export async function handleAdmin(req: Request, res: Response) {
 
       let query = supabaseAdmin
         .from('admin_users')
-        .select('id, full_name, language, created_at', { count: 'exact' })
+        .select('id, full_name, language, is_verified, created_at', { count: 'exact' })
         .order('created_at', { ascending: false })
         .range(offset, offset + limit - 1);
 
@@ -141,7 +145,148 @@ export async function handleAdmin(req: Request, res: Response) {
     }
 
     // ============================================================
-    // 2. ACTIONS EN MASSE SUR LES PROFILS (Étoiles, Commentaires, Réponses)
+    // 2. RECHERCHE DES ID (Profils, Annonces, Commentaires, Réponses)
+    // ============================================================
+    if (action === 'search_profiles') {
+      const search = String(body.search || '').trim();
+      const limit = Math.min(Math.max(Number(body.limit) || 30, 1), 100);
+
+      let query = supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, slug, is_verified, account_type, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (search) {
+        query = query.ilike('full_name', `%${search}%`);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        console.error('[ADMIN] search_profiles error:', error);
+        return res.status(400).json({ error: error.message });
+      }
+      return res.status(200).json({ profiles: data || [] });
+    }
+
+    if (action === 'get_profile_comments') {
+      const profileId = String(body.profile_id || '').trim();
+      if (!profileId) {
+        return res.status(400).json({ error: 'profile_id requis.' });
+      }
+
+      const { data: comments, error: cErr } = await supabaseAdmin
+        .from('profile_comments')
+        .select('id, profile_id, author_id, content, created_at')
+        .eq('profile_id', profileId)
+        .order('created_at', { ascending: true });
+
+      if (cErr) {
+        console.error('[ADMIN] get_profile_comments error:', cErr);
+        return res.status(400).json({ error: cErr.message });
+      }
+
+      const commentIds = (comments || []).map((c: any) => c.id);
+      let replies: any[] = [];
+      if (commentIds.length > 0) {
+        const { data: rData, error: rErr } = await supabaseAdmin
+          .from('profile_comment_replies')
+          .select('id, comment_id, author_id, content, created_at')
+          .in('comment_id', commentIds)
+          .order('created_at', { ascending: true });
+
+        if (rErr) {
+          console.error('[ADMIN] get_profile_comments replies error:', rErr);
+          return res.status(400).json({ error: rErr.message });
+        }
+        replies = rData || [];
+      }
+
+      const repliesByComment: Record<string, any[]> = {};
+      replies.forEach((r) => {
+        if (!repliesByComment[r.comment_id]) repliesByComment[r.comment_id] = [];
+        repliesByComment[r.comment_id].push(r);
+      });
+
+      const merged = (comments || []).map((c: any) => ({
+        ...c,
+        replies: repliesByComment[c.id] || [],
+      }));
+
+      return res.status(200).json({ comments: merged });
+    }
+
+    if (action === 'search_announcements') {
+      const search = String(body.search || '').trim();
+      const limit = Math.min(Math.max(Number(body.limit) || 30, 1), 100);
+
+      let query = supabaseAdmin
+        .from('announcements')
+        .select('id, profile_id, title, content, likes_count, comments_count, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (search) {
+        query = query.ilike('title', `%${search}%`);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        console.error('[ADMIN] search_announcements error:', error);
+        return res.status(400).json({ error: error.message });
+      }
+      return res.status(200).json({ announcements: data || [] });
+    }
+
+    if (action === 'get_announcement_comments') {
+      const announcementId = String(body.announcement_id || '').trim();
+      if (!announcementId) {
+        return res.status(400).json({ error: 'announcement_id requis.' });
+      }
+
+      const { data: comments, error: cErr } = await supabaseAdmin
+        .from('announcement_comments')
+        .select('id, announcement_id, author_id, content, created_at')
+        .eq('announcement_id', announcementId)
+        .order('created_at', { ascending: true });
+
+      if (cErr) {
+        console.error('[ADMIN] get_announcement_comments error:', cErr);
+        return res.status(400).json({ error: cErr.message });
+      }
+
+      const commentIds = (comments || []).map((c: any) => c.id);
+      let replies: any[] = [];
+      if (commentIds.length > 0) {
+        const { data: rData, error: rErr } = await supabaseAdmin
+          .from('announcement_comment_replies')
+          .select('id, comment_id, author_id, content, created_at')
+          .in('comment_id', commentIds)
+          .order('created_at', { ascending: true });
+
+        if (rErr) {
+          console.error('[ADMIN] get_announcement_comments replies error:', rErr);
+          return res.status(400).json({ error: rErr.message });
+        }
+        replies = rData || [];
+      }
+
+      const repliesByComment: Record<string, any[]> = {};
+      replies.forEach((r) => {
+        if (!repliesByComment[r.comment_id]) repliesByComment[r.comment_id] = [];
+        repliesByComment[r.comment_id].push(r);
+      });
+
+      const merged = (comments || []).map((c: any) => ({
+        ...c,
+        replies: repliesByComment[c.id] || [],
+      }));
+
+      return res.status(200).json({ comments: merged });
+    }
+
+    // ============================================================
+    // 3. ACTIONS EN MASSE SUR LES PROFILS (Étoiles, Commentaires, Réponses)
     // ============================================================
     if (action === 'bulk_star_profile') {
       const profileId = String(body.profile_id || '').trim();
@@ -243,7 +388,7 @@ export async function handleAdmin(req: Request, res: Response) {
     }
 
     // ============================================================
-    // 3. ACTIONS EN MASSE SUR LES ANNONCES (Likes, Commentaires, Réponses)
+    // 4. ACTIONS EN MASSE SUR LES ANNONCES (Likes, Commentaires, Réponses)
     // ============================================================
     if (action === 'bulk_like_announcement') {
       const announcementId = String(body.announcement_id || '').trim();
@@ -343,55 +488,13 @@ export async function handleAdmin(req: Request, res: Response) {
     }
 
     // ============================================================
-    // 4. ANNONCES PROVISOIRES (announcements_pending -> validation)
+    // 5. ANNONCES PROVISOIRES (créées par les utilisateurs authentifiés)
     // ============================================================
-    if (action === 'create_pending_announcement') {
-      const profileId = String(body.profile_id || '').trim();
-      const title = String(body.title || '').trim();
-      const content = String(body.content || '').trim();
-
-      if (!profileId || !title || !content) {
-        return res.status(400).json({ error: 'profile_id, title et content requis.' });
-      }
-
-      const image_urls = Array.isArray(body.image_urls)
-        ? body.image_urls.filter((u: any) => typeof u === 'string' && u.trim())
-        : [];
-      const video_urls = Array.isArray(body.video_urls)
-        ? body.video_urls.filter((u: any) => typeof u === 'string' && u.trim())
-        : [];
-      const link_url = typeof body.link_url === 'string' && body.link_url.trim()
-        ? body.link_url.trim()
-        : null;
-      const link_title = typeof body.link_title === 'string' && body.link_title.trim()
-        ? body.link_title.trim()
-        : null;
-
-      const { data, error } = await supabaseAdmin
-        .from('announcements_pending')
-        .insert({
-          profile_id: profileId,
-          title,
-          content,
-          image_urls,
-          video_urls,
-          link_url,
-          link_title,
-        })
-        .select('*')
-        .single();
-
-      if (error) {
-        console.error('[ADMIN] create_pending_announcement error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ pending_announcement: data });
-    }
-
     if (action === 'list_pending_announcements') {
-      const profileId = typeof body.profile_id === 'string' && body.profile_id.trim()
-        ? body.profile_id.trim()
-        : null;
+      const profileId =
+        typeof body.profile_id === 'string' && body.profile_id.trim()
+          ? body.profile_id.trim()
+          : null;
       const limit = Math.min(Math.max(Number(body.limit) || 50, 1), 200);
       const offset = Math.max(Number(body.offset) || 0, 0);
 
