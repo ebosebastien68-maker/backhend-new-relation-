@@ -12,7 +12,6 @@ const supabaseAdmin: SupabaseClient = createClient(
   { auth: { persistSession: false, autoRefreshToken: false } }
 );
 
-
 function isAdminAuthorized(req: Request): boolean {
   if (!ADMIN_SECRET_KEY) return false;
   const headerKey = req.headers['x-admin-key'];
@@ -62,11 +61,24 @@ async function resolveAdminAuthorIds(body: any): Promise<string[]> {
 }
 
 export async function handleAdmin(req: Request, res: Response) {
+  console.log('[ADMIN] Requête reçue:', {
+    method: req.method,
+    path: req.originalUrl,
+    action: req.body?.action,
+    hasAdminKeyHeader: Boolean(req.headers['x-admin-key']),
+    hasAuthHeader: Boolean(req.headers.authorization),
+    hasEnvAdminKey: Boolean(ADMIN_SECRET_KEY),
+    hasSupabaseUrl: Boolean(SUPABASE_URL),
+    hasSupabaseServiceKey: Boolean(SUPABASE_SERVICE_KEY),
+  });
+
   if (req.method !== 'POST') {
+    console.warn('[ADMIN] Méthode refusée:', req.method);
     return res.status(405).json({ error: 'Méthode non autorisée.' });
   }
 
   if (!isAdminAuthorized(req)) {
+    console.warn('[ADMIN] Accès refusé (clé invalide ou ADMIN_SECRET_KEY manquante)');
     return res.status(401).json({ error: 'Accès administrateur non autorisé.' });
   }
 
@@ -107,7 +119,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .insert(rows)
         .select('id, full_name, is_verified, language, account_type, created_at');
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] create_admin_accounts error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ created: data || [], count: (data || []).length });
     }
 
@@ -127,7 +142,10 @@ export async function handleAdmin(req: Request, res: Response) {
       }
 
       const { data, error, count } = await query;
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] list_admin_accounts error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ accounts: data || [], total: count ?? 0 });
     }
 
@@ -156,7 +174,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .from('profile_stars')
         .upsert(rows, { onConflict: 'profile_id,author_id' });
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_star_profile error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ ok: true, count: rows.length });
     }
 
@@ -188,7 +209,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .insert(rows)
         .select('id, profile_id, author_id, content, created_at');
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_comment_profile error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ ok: true, count: (data || []).length, comments: data || [] });
     }
 
@@ -220,7 +244,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .insert(rows)
         .select('id, comment_id, author_id, content, created_at');
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_reply_profile_comment error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ ok: true, count: (data || []).length, replies: data || [] });
     }
 
@@ -247,7 +274,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .from('announcement_likes')
         .upsert(rows, { onConflict: 'announcement_id,author_id', ignoreDuplicates: true });
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_like_announcement error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ ok: true, count: rows.length });
     }
 
@@ -279,7 +309,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .insert(rows)
         .select('id, announcement_id, author_id, content, created_at');
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_comment_announcement error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ ok: true, count: (data || []).length, comments: data || [] });
     }
 
@@ -311,7 +344,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .insert(rows)
         .select('id, comment_id, author_id, content, created_at');
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] bulk_reply_announcement_comment error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ ok: true, count: (data || []).length, replies: data || [] });
     }
 
@@ -354,7 +390,10 @@ export async function handleAdmin(req: Request, res: Response) {
         .select('*')
         .single();
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] create_pending_announcement error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(201).json({ pending_announcement: data });
     }
 
@@ -376,7 +415,10 @@ export async function handleAdmin(req: Request, res: Response) {
       }
 
       const { data, error, count } = await query;
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] list_pending_announcements error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ pending_announcements: data || [], total: count ?? 0 });
     }
 
@@ -390,7 +432,10 @@ export async function handleAdmin(req: Request, res: Response) {
         p_pending_id: pendingId,
       });
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] approve_pending_announcement error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ ok: true, announcement_id: data });
     }
 
@@ -405,12 +450,17 @@ export async function handleAdmin(req: Request, res: Response) {
         .delete()
         .eq('id', pendingId);
 
-      if (error) return res.status(400).json({ error: error.message });
+      if (error) {
+        console.error('[ADMIN] delete_pending_announcement error:', error);
+        return res.status(400).json({ error: error.message });
+      }
       return res.status(200).json({ ok: true });
     }
 
+    console.warn('[ADMIN] Action inconnue:', action);
     return res.status(400).json({ error: `Action inconnue : ${action}` });
   } catch (err: any) {
+    console.error('[ADMIN] Erreur interne:', err);
     return res.status(500).json({ error: err?.message || 'Erreur interne du serveur.' });
   }
 }
