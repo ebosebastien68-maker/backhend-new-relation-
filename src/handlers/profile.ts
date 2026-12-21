@@ -6,7 +6,7 @@ const SUPABASE_URL      = process.env.SUPABASE_URL!
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY!
 const BUCKET_NAME       = 'profile-media'
 
-const ALLOWED_CONTEXTS          = ['avatar'] as const
+const ALLOWED_CONTEXTS          = ['avatar', 'announcement_image', 'announcement_video'] as const
 const VALID_ACCOUNT_TYPES       = ['public', 'private'] as const
 const VALID_CATEGORIES          = ['business', 'love', 'friendship'] as const
 const MAX_PENDING_ANNOUNCEMENTS = 5
@@ -166,7 +166,11 @@ async function getSignedUploadUrl(req: Request, res: Response): Promise<void> {
   }
 
   const timestampMs = Date.now()
-  const objectPath  = `${userId}/${context}/${timestampMs}`
+  const randomSuffix = Math.floor(Math.random() * 10000)
+  const objectPath  =
+    context === 'avatar'
+      ? `${userId}/${context}/${timestampMs}`
+      : `${userId}/${context}/${timestampMs}_${randomSuffix}`
 
   const signEndpoint = `${SUPABASE_URL}/storage/v1/object/upload/sign/${BUCKET_NAME}/${objectPath}`
 
@@ -207,8 +211,8 @@ async function confirmAvatarUpload(req: Request, res: Response): Promise<void> {
   const context = String(req.body?.context ?? 'avatar').trim()
   const path    = String(req.body?.path ?? '').trim()
 
-  if (!(ALLOWED_CONTEXTS as readonly string[]).includes(context)) {
-    res.status(400).json({ error: 'Contexte d’upload non autorisé.' })
+  if (context !== 'avatar') {
+    res.status(400).json({ error: 'Contexte de confirmation non autorisé.' })
     return
   }
 
