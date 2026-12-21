@@ -295,20 +295,20 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'profile_id et stars (1 à 5) requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id) => ({
+      const rows = adminIds.map((admin_id) => ({
         profile_id: profileId,
-        author_id,
+        admin_id,
         stars,
       }));
 
       const { error } = await supabaseAdmin
         .from('profile_stars')
-        .upsert(rows, { onConflict: 'profile_id,author_id' });
+        .upsert(rows, { onConflict: 'profile_id,admin_id' });
 
       if (error) {
         console.error('[ADMIN] bulk_star_profile error:', error);
@@ -329,21 +329,21 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'profile_id et content(s) requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id, idx) => ({
+      const rows = adminIds.map((admin_id, idx) => ({
         profile_id: profileId,
-        author_id,
+        admin_id,
         content: contents[idx % contents.length],
       }));
 
       const { data, error } = await supabaseAdmin
         .from('profile_comments')
         .insert(rows)
-        .select('id, profile_id, author_id, content, created_at');
+        .select('id, profile_id, admin_id, author_id, content, created_at');
 
       if (error) {
         console.error('[ADMIN] bulk_comment_profile error:', error);
@@ -364,21 +364,21 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'comment_id et content(s) requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id, idx) => ({
+      const rows = adminIds.map((admin_id, idx) => ({
         comment_id: commentId,
-        author_id,
+        admin_id,
         content: contents[idx % contents.length],
       }));
 
       const { data, error } = await supabaseAdmin
         .from('profile_comment_replies')
         .insert(rows)
-        .select('id, comment_id, author_id, content, created_at');
+        .select('id, comment_id, admin_id, author_id, content, created_at');
 
       if (error) {
         console.error('[ADMIN] bulk_reply_profile_comment error:', error);
@@ -396,19 +396,19 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'announcement_id requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id) => ({
+      const rows = adminIds.map((admin_id) => ({
         announcement_id: announcementId,
-        author_id,
+        admin_id,
       }));
 
       const { error } = await supabaseAdmin
         .from('announcement_likes')
-        .upsert(rows, { onConflict: 'announcement_id,author_id', ignoreDuplicates: true });
+        .upsert(rows, { onConflict: 'announcement_id,admin_id', ignoreDuplicates: true });
 
       if (error) {
         console.error('[ADMIN] bulk_like_announcement error:', error);
@@ -429,21 +429,21 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'announcement_id et content(s) requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id, idx) => ({
+      const rows = adminIds.map((admin_id, idx) => ({
         announcement_id: announcementId,
-        author_id,
+        admin_id,
         content: contents[idx % contents.length],
       }));
 
       const { data, error } = await supabaseAdmin
         .from('announcement_comments')
         .insert(rows)
-        .select('id, announcement_id, author_id, content, created_at');
+        .select('id, announcement_id, admin_id, author_id, content, created_at');
 
       if (error) {
         console.error('[ADMIN] bulk_comment_announcement error:', error);
@@ -464,21 +464,21 @@ export async function handleAdmin(req: Request, res: Response) {
         return res.status(400).json({ error: 'comment_id et content(s) requis.' });
       }
 
-      const authorIds = await resolveAdminAuthorIds(body);
-      if (authorIds.length === 0) {
+      const adminIds = await resolveAdminAuthorIds(body);
+      if (adminIds.length === 0) {
         return res.status(400).json({ error: 'Aucun admin_id sélectionné.' });
       }
 
-      const rows = authorIds.map((author_id, idx) => ({
+      const rows = adminIds.map((admin_id, idx) => ({
         comment_id: commentId,
-        author_id,
+        admin_id,
         content: contents[idx % contents.length],
       }));
 
       const { data, error } = await supabaseAdmin
         .from('announcement_comment_replies')
         .insert(rows)
-        .select('id, comment_id, author_id, content, created_at');
+        .select('id, comment_id, admin_id, author_id, content, created_at');
 
       if (error) {
         console.error('[ADMIN] bulk_reply_announcement_comment error:', error);
