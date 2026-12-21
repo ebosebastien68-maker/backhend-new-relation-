@@ -38,7 +38,7 @@ async function resolveAdminAuthorIds(body: any): Promise<string[]> {
     if (cleanNames.length === 0) return [];
 
     const { data, error } = await supabaseAdmin
-      .from('fake_profiles')
+      .from('admin_users')
       .select('id, full_name')
       .in('full_name', cleanNames);
 
@@ -49,7 +49,7 @@ async function resolveAdminAuthorIds(body: any): Promise<string[]> {
   if (typeof body.count === 'number' && body.count > 0) {
     const limit = Math.min(Math.floor(body.count), 500);
     const { data, error } = await supabaseAdmin
-      .from('fake_profiles')
+      .from('admin_users')
       .select('id')
       .limit(limit);
 
@@ -65,15 +65,9 @@ export async function handleAdmin(req: Request, res: Response) {
     method: req.method,
     path: req.originalUrl,
     action: req.body?.action,
-    hasAdminKeyHeader: Boolean(req.headers['x-admin-key']),
-    hasAuthHeader: Boolean(req.headers.authorization),
-    hasEnvAdminKey: Boolean(ADMIN_SECRET_KEY),
-    hasSupabaseUrl: Boolean(SUPABASE_URL),
-    hasSupabaseServiceKey: Boolean(SUPABASE_SERVICE_KEY),
   });
 
   if (req.method !== 'POST') {
-    console.warn('[ADMIN] Méthode refusée:', req.method);
     return res.status(405).json({ error: 'Méthode non autorisée.' });
   }
 
@@ -87,7 +81,7 @@ export async function handleAdmin(req: Request, res: Response) {
 
   try {
     // ============================================================
-    // 1. GESTION DES COMPTES FICTIFS / ADMIN (fake_profiles)
+    // 1. GESTION DES COMPTES FICTIFS / ADMIN (admin_users)
     // ============================================================
     if (action === 'create_admin_accounts') {
       const rawNames: string[] = Array.isArray(body.full_names)
@@ -105,19 +99,16 @@ export async function handleAdmin(req: Request, res: Response) {
       }
 
       const language = String(body.language || 'fr').trim() || 'fr';
-      const is_verified = Boolean(body.is_verified);
 
       const rows = names.map((full_name) => ({
         full_name,
-        is_verified,
         language,
-        account_type: 'public',
       }));
 
       const { data, error } = await supabaseAdmin
-        .from('fake_profiles')
+        .from('admin_users')
         .insert(rows)
-        .select('id, full_name, is_verified, language, account_type, created_at');
+        .select('id, full_name, language, created_at');
 
       if (error) {
         console.error('[ADMIN] create_admin_accounts error:', error);
@@ -132,8 +123,8 @@ export async function handleAdmin(req: Request, res: Response) {
       const offset = Math.max(Number(body.offset) || 0, 0);
 
       let query = supabaseAdmin
-        .from('fake_profiles')
-        .select('id, full_name, is_verified, language, account_type, created_at', { count: 'exact' })
+        .from('admin_users')
+        .select('id, full_name, language, created_at', { count: 'exact' })
         .order('created_at', { ascending: false })
         .range(offset, offset + limit - 1);
 
