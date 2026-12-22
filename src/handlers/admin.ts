@@ -557,6 +557,92 @@ export async function handleAdmin(req: Request, res: Response) {
       return res.status(200).json({ ok: true });
     }
 
+    // ============================================================
+    // 6. NOTIFICATIONS SYSTÈME (Ciblée ou Diffusion globale)
+    // ============================================================
+    if (action === 'send_system_notification') {
+      const targetScope = String(body.target_scope || (body.recipient_id ? 'single' : 'all')).trim();
+      const recipientId =
+        targetScope === 'single' && typeof body.recipient_id === 'string' && body.recipient_id.trim()
+          ? body.recipient_id.trim()
+          : null;
+
+      if (targetScope === 'single' && !recipientId) {
+        return res.status(400).json({ error: 'recipient_id requis pour un envoi ciblé.' });
+      }
+
+      const title = String(body.title || '').trim();
+      const content = String(body.body || '').trim();
+      const actorFullName = String(body.actor_full_name || 'MEET').trim() || 'MEET';
+      const recipientLanguage =
+        typeof body.recipient_language === 'string' && body.recipient_language.trim()
+          ? body.recipient_language.trim()
+          : null;
+
+      if (!title) {
+        return res.status(400).json({ error: 'Le titre de la notification est requis.' });
+      }
+
+      const { data, error } = await supabaseAdmin
+        .from('notifications')
+        .insert({
+          recipient_id: recipientId,
+          category: 'system',
+          actor_id: null,
+          actor_full_name: actorFullName,
+          title,
+          body: content || null,
+          reference_id: null,
+          is_read: false,
+          recipient_language: recipientLanguage,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        console.error('[ADMIN] send_system_notification error:', error);
+        return res.status(400).json({ error: error.message });
+      }
+      return res.status(201).json({ ok: true, notification: data });
+    }
+
+    if (action === 'list_system_notifications') {
+      const limit = Math.min(Math.max(Number(body.limit) || 50, 1), 200);
+      const offset = Math.max(Number(body.offset) || 0, 0);
+
+      const { data, error, count } = await supabaseAdmin
+        .from('notifications')
+        .select('*', { count: 'exact' })
+        .eq('category', 'system')
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
+
+      if (error) {
+        console.error('[ADMIN] list_system_notifications error:', error);
+        return res.status(400).json({ error: error.message });
+      }
+      return res.status(200).json({ notifications: data || [], total: count ?? 0 });
+    }
+
+    if (action === 'delete_system_notification') {
+      const notificationId = String(body.notification_id || '').trim();
+      if (!notificationId) {
+        return res.status(400).json({ error: 'notification_id requis.' });
+      }
+
+      const { error } = await supabaseAdmin
+        .from('notifications')
+        .delete()
+        .eq('id', notificationId)
+        .eq('category', 'system');
+
+      if (error) {
+        console.error('[ADMIN] delete_system_notification error:', error);
+        return res.status(400).json({ error: error.message });
+      }
+      return res.status(200).json({ ok: true });
+    }
+
     console.warn('[ADMIN] Action inconnue:', action);
     return res.status(400).json({ error: `Action inconnue : ${action}` });
   } catch (err: any) {
