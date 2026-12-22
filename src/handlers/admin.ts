@@ -643,6 +643,87 @@ export async function handleAdmin(req: Request, res: Response) {
       return res.status(200).json({ ok: true });
     }
 
+    // ============================================================
+    // 7. PROFILS SIGNALÉS & MASQUÉS (is_hidden = true / profile_reports)
+    // ============================================================
+    if (action === 'list_hidden_reported_profiles') {
+      const { data: profiles, error: pErr } = await supabaseAdmin
+        .from('profiles')
+        .select('id, full_name, slug, is_verified, account_type, is_hidden, created_at')
+        .eq('is_hidden', true)
+        .order('created_at', { ascending: false });
+
+      if (pErr) {
+        console.error('[ADMIN] list_hidden_reported_profiles error:', pErr);
+        return res.status(400).json({ error: pErr.message });
+      }
+
+      const profileIds = (profiles || []).map((p: any) => p.id);
+      let reports: any[] = [];
+      if (profileIds.length > 0) {
+        const { data: rData, error: rErr } = await supabaseAdmin
+          .from('profile_reports')
+          .select('id, reported_profile_id, reporter_id, reporter_key, reason, created_at')
+          .in('reported_profile_id', profileIds)
+          .order('created_at', { ascending: false });
+
+        if (rErr) {
+          console.error('[ADMIN] list_hidden_reported_profiles reports error:', rErr);
+          return res.status(400).json({ error: rErr.message });
+        }
+        reports = rData || [];
+      }
+
+      const reportsByProfile: Record<string, any[]> = {};
+      reports.forEach((r) => {
+        if (!reportsByProfile[r.reported_profile_id]) {
+          reportsByProfile[r.reported_profile_id] = [];
+        }
+        reportsByProfile[r.reported_profile_id].push(r);
+      });
+
+      const merged = (profiles || []).map((p: any) => ({
+        ...p,
+        reports_count: (reportsByProfile[p.id] || []).length,
+        reports: reportsByProfile[p.id] || [],
+      }));
+
+      return res.status(200).json({ profiles: merged, total: merged.length });
+    }
+
+    if (action === 'restore_hidden_profile') {
+      const profileId = String(body.profile_id || '').trim();
+      const clearReports = body.clear_reports !== false;
+
+      if (!profileId) {
+        return res.status(400).json({ error: 'profile_id requis.' });
+      }
+
+      const { error: uErr } = await supabaseAdmin
+        .from('profiles')
+        .update({ is_hidden: false })
+        .eq('id', profileId);
+
+      if (uErr) {
+        console.error('[ADMIN] restore_hidden_profile update error:', uErr);
+        return res.status(400).json({ error: uErr.message });
+      }
+
+      if (clearReports) {
+        const { error: dErr } = await supabaseAdmin
+          .from('profile_reports')
+          .delete()
+          .eq('reported_profile_id', profileId);
+
+        if (dErr) {
+          console.error('[ADMIN] restore_hidden_profile clear reports error:', dErr);
+          return res.status(400).json({ error: dErr.message });
+        }
+      }
+
+      return res.status(200).json({ ok: true, profile_id: profileId });
+    }
+
     console.warn('[ADMIN] Action inconnue:', action);
     return res.status(400).json({ error: `Action inconnue : ${action}` });
   } catch (err: any) {
