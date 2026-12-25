@@ -25,41 +25,117 @@ function isAdminAuthorized(req: Request): boolean {
   return false;
 }
 
-async function resolveAdminAuthorIds(body: any): Promise<string[]> {
-  if (Array.isArray(body.admin_ids) && body.admin_ids.length > 0) {
-    return Array.from(
-      new Set(body.admin_ids.filter((id: any) => typeof id === 'string' && id.trim()))
-    );
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
   }
+  return arr;
+}
 
-  if (Array.isArray(body.full_names) && body.full_names.length > 0) {
-    const cleanNames = body.full_names
-      .map((n: any) => String(n || '').trim())
-      .filter(Boolean);
+async function fetchAllAdminUserIds(): Promise<string[]> {
+  const allIds: string[] = [];
+  const pageSize = 1000;
+  let offset = 0;
 
-    if (cleanNames.length === 0) return [];
-
-    const { data, error } = await supabaseAdmin
-      .from('admin_users')
-      .select('id, full_name')
-      .in('full_name', cleanNames);
-
-    if (error) throw new Error(error.message);
-    return (data || []).map((r: any) => r.id);
-  }
-
-  if (typeof body.count === 'number' && body.count > 0) {
-    const limit = Math.min(Math.floor(body.count), 500);
+  while (true) {
     const { data, error } = await supabaseAdmin
       .from('admin_users')
       .select('id')
-      .limit(limit);
+      .range(offset, offset + pageSize - 1);
 
     if (error) throw new Error(error.message);
-    return (data || []).map((r: any) => r.id);
+    if (!data || data.length === 0) break;
+
+    for (const row of data) {
+      if (row?.id) allIds.push(row.id);
+    }
+
+    if (data.length < pageSize) break;
+    offset += pageSize;
   }
 
-  return [];
+  return allIds;
+}
+
+async function fetchExistingAdminIds(
+  table: string,
+  targetColumn: string,
+  targetId: string
+): Promise<Set<string>> {
+  const existing = new Set<string>();
+  const pageSize = 1000;
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await supabaseAdmin
+      .from(table)
+      .select('admin_user_id')
+      .eq(targetColumn, targetId)
+      .not('admin_user_id', 'is', null)
+      .range(offset, offset + pageSize - 1);
+
+    if (error) throw new Error(error.message);
+    if (!data || data.length === 0) break;
+
+    for (const row of data) {
+      if (row?.admin_user_id) existing.add(row.admin_user_id);
+    }
+
+    if (data.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return existing;
+}
+
+async function pickRandomUnusedAdminUserIds(
+  table: string,
+  targetColumn: string,
+  targetId: string,
+  requestedCount: number
+): Promise<{
+  selectedIds: string[];
+  availableBefore: number;
+  alreadyActed: number;
+}> {
+  const [allIds, existingIds] = await Promise.all([
+    fetchAllAdminUserIds(),
+    fetchExistingAdminIds(table, targetColumn, targetId),
+  ]);
+
+  const unusedIds = allIds.filter((id) => !existingIds.has(id));
+  const shuffled = shuffleArray(unusedIds);
+  const selectedIds = shuffled.slice(0, Math.max(0, Math.floor(requestedCount)));
+
+  return {
+    selectedIds,
+    availableBefore: unusedIds.length,
+    alreadyActed: existingIds.size,
+  };
+}
+
+async function insertInChunks<T>(
+  table: string,
+  rows: T[],
+  chunkSize = 500,
+  selectColumns?: string
+): Promise<any[]> {
+  const results: any[] = [];
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const query = supabaseAdmin.from(table).insert(chunk);
+    if (selectColumns) {
+      const { data, error } = await query.select(selectColumns);
+      if (error) throw new Error(error.message);
+      if (data) results.push(...data);
+    } else {
+      const { error } = await query;
+      if (error) throw new Error(error.message);
+    }
+  }
+  return results;
 }
 
 export async function handleAdmin(req: Request, res: Response) {
@@ -109,16 +185,14 @@ export async function handleAdmin(req: Request, res: Response) {
         is_verified,
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('admin_users')
-        .insert(rows)
-        .select('id, full_name, language, is_verified, created_at');
+      const created = await insertInChunks(
+        'admin_users',
+        rows,
+        500,
+        'id, full_name, language, is_verified, created_at'
+      );
 
-      if (error) {
-        console.error('[ADMIN] create_admin_accounts error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ created: data || [], count: (data || []).length });
+      return res.status(201).json({ created, count: created.length });
     }
 
     if (action === 'list_admin_accounts') {
@@ -291,31 +365,41 @@ export async function handleAdmin(req: Request, res: Response) {
     if (action === 'bulk_star_profile') {
       const profileId = String(body.profile_id || '').trim();
       const stars = Number(body.stars);
+      const count = Math.floor(Number(body.count));
+
       if (!profileId || !Number.isInteger(stars) || stars < 1 || stars > 5) {
         return res.status(400).json({ error: 'profile_id et stars (1 à 5) requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre d’utilisateurs > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds('profile_stars', 'profile_id', profileId, count);
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà étoilé ce profil.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const rows = selectedIds.map((admin_user_id) => ({
         profile_id: profileId,
         rater_type: 'admin',
         admin_user_id,
         stars,
       }));
 
-      const { error } = await supabaseAdmin
-        .from('profile_stars')
-        .upsert(rows, { onConflict: 'profile_id,admin_user_id' });
+      await insertInChunks('profile_stars', rows, 500);
 
-      if (error) {
-        console.error('[ADMIN] bulk_star_profile error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(200).json({ ok: true, count: rows.length });
+      return res.status(200).json({
+        ok: true,
+        count: rows.length,
+        requested: count,
+        remaining_available: availableBefore - rows.length,
+      });
     }
 
     if (action === 'bulk_comment_profile') {
@@ -325,33 +409,48 @@ export async function handleAdmin(req: Request, res: Response) {
         : typeof body.content === 'string' && body.content.trim()
         ? [body.content.trim()]
         : [];
+      const count = Math.floor(Number(body.count) || contents.length);
 
       if (!profileId || contents.length === 0) {
         return res.status(400).json({ error: 'profile_id et content(s) requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre de commentaires > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id, idx) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds('profile_comments', 'profile_id', profileId, count);
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà commenté ce profil.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const shuffledContents = shuffleArray(contents);
+      const rows = selectedIds.map((admin_user_id, idx) => ({
         profile_id: profileId,
         author_type: 'admin',
         admin_user_id,
-        content: contents[idx % contents.length],
+        content: shuffledContents[idx % shuffledContents.length],
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('profile_comments')
-        .insert(rows)
-        .select('id, profile_id, admin_user_id, author_id, content, created_at');
+      const data = await insertInChunks(
+        'profile_comments',
+        rows,
+        500,
+        'id, profile_id, admin_user_id, author_id, content, created_at'
+      );
 
-      if (error) {
-        console.error('[ADMIN] bulk_comment_profile error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ ok: true, count: (data || []).length, comments: data || [] });
+      return res.status(201).json({
+        ok: true,
+        count: data.length,
+        requested: count,
+        remaining_available: availableBefore - data.length,
+        comments: data,
+      });
     }
 
     if (action === 'bulk_reply_profile_comment') {
@@ -361,33 +460,53 @@ export async function handleAdmin(req: Request, res: Response) {
         : typeof body.content === 'string' && body.content.trim()
         ? [body.content.trim()]
         : [];
+      const count = Math.floor(Number(body.count) || contents.length);
 
       if (!commentId || contents.length === 0) {
         return res.status(400).json({ error: 'comment_id et content(s) requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre de réponses > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id, idx) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds(
+          'profile_comment_replies',
+          'comment_id',
+          commentId,
+          count
+        );
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà répondu à ce commentaire.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const shuffledContents = shuffleArray(contents);
+      const rows = selectedIds.map((admin_user_id, idx) => ({
         comment_id: commentId,
         author_type: 'admin',
         admin_user_id,
-        content: contents[idx % contents.length],
+        content: shuffledContents[idx % shuffledContents.length],
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('profile_comment_replies')
-        .insert(rows)
-        .select('id, comment_id, admin_user_id, author_id, content, created_at');
+      const data = await insertInChunks(
+        'profile_comment_replies',
+        rows,
+        500,
+        'id, comment_id, admin_user_id, author_id, content, created_at'
+      );
 
-      if (error) {
-        console.error('[ADMIN] bulk_reply_profile_comment error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ ok: true, count: (data || []).length, replies: data || [] });
+      return res.status(201).json({
+        ok: true,
+        count: data.length,
+        requested: count,
+        remaining_available: availableBefore - data.length,
+        replies: data,
+      });
     }
 
     // ============================================================
@@ -395,30 +514,45 @@ export async function handleAdmin(req: Request, res: Response) {
     // ============================================================
     if (action === 'bulk_like_announcement') {
       const announcementId = String(body.announcement_id || '').trim();
+      const count = Math.floor(Number(body.count));
+
       if (!announcementId) {
         return res.status(400).json({ error: 'announcement_id requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre de likes > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds(
+          'announcement_likes',
+          'announcement_id',
+          announcementId,
+          count
+        );
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà liké cette annonce.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const rows = selectedIds.map((admin_user_id) => ({
         announcement_id: announcementId,
         author_type: 'admin',
         admin_user_id,
       }));
 
-      const { error } = await supabaseAdmin
-        .from('announcement_likes')
-        .upsert(rows, { onConflict: 'announcement_id,admin_user_id', ignoreDuplicates: true });
+      await insertInChunks('announcement_likes', rows, 500);
 
-      if (error) {
-        console.error('[ADMIN] bulk_like_announcement error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(200).json({ ok: true, count: rows.length });
+      return res.status(200).json({
+        ok: true,
+        count: rows.length,
+        requested: count,
+        remaining_available: availableBefore - rows.length,
+      });
     }
 
     if (action === 'bulk_comment_announcement') {
@@ -428,33 +562,53 @@ export async function handleAdmin(req: Request, res: Response) {
         : typeof body.content === 'string' && body.content.trim()
         ? [body.content.trim()]
         : [];
+      const count = Math.floor(Number(body.count) || contents.length);
 
       if (!announcementId || contents.length === 0) {
         return res.status(400).json({ error: 'announcement_id et content(s) requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre de commentaires > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id, idx) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds(
+          'announcement_comments',
+          'announcement_id',
+          announcementId,
+          count
+        );
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà commenté cette annonce.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const shuffledContents = shuffleArray(contents);
+      const rows = selectedIds.map((admin_user_id, idx) => ({
         announcement_id: announcementId,
         author_type: 'admin',
         admin_user_id,
-        content: contents[idx % contents.length],
+        content: shuffledContents[idx % shuffledContents.length],
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('announcement_comments')
-        .insert(rows)
-        .select('id, announcement_id, admin_user_id, author_id, content, created_at');
+      const data = await insertInChunks(
+        'announcement_comments',
+        rows,
+        500,
+        'id, announcement_id, admin_user_id, author_id, content, created_at'
+      );
 
-      if (error) {
-        console.error('[ADMIN] bulk_comment_announcement error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ ok: true, count: (data || []).length, comments: data || [] });
+      return res.status(201).json({
+        ok: true,
+        count: data.length,
+        requested: count,
+        remaining_available: availableBefore - data.length,
+        comments: data,
+      });
     }
 
     if (action === 'bulk_reply_announcement_comment') {
@@ -464,33 +618,53 @@ export async function handleAdmin(req: Request, res: Response) {
         : typeof body.content === 'string' && body.content.trim()
         ? [body.content.trim()]
         : [];
+      const count = Math.floor(Number(body.count) || contents.length);
 
       if (!commentId || contents.length === 0) {
         return res.status(400).json({ error: 'comment_id et content(s) requis.' });
       }
-
-      const adminUserIds = await resolveAdminAuthorIds(body);
-      if (adminUserIds.length === 0) {
-        return res.status(400).json({ error: 'Aucun admin_user_id sélectionné.' });
+      if (!Number.isFinite(count) || count <= 0) {
+        return res.status(400).json({ error: 'count (nombre de réponses > 0) requis.' });
       }
 
-      const rows = adminUserIds.map((admin_user_id, idx) => ({
+      const { selectedIds, availableBefore, alreadyActed } =
+        await pickRandomUnusedAdminUserIds(
+          'announcement_comment_replies',
+          'comment_id',
+          commentId,
+          count
+        );
+
+      if (selectedIds.length === 0) {
+        return res.status(400).json({
+          error: 'Tous les admin_users disponibles ont déjà répondu à ce commentaire.',
+          available_before: availableBefore,
+          already_acted: alreadyActed,
+        });
+      }
+
+      const shuffledContents = shuffleArray(contents);
+      const rows = selectedIds.map((admin_user_id, idx) => ({
         comment_id: commentId,
         author_type: 'admin',
         admin_user_id,
-        content: contents[idx % contents.length],
+        content: shuffledContents[idx % shuffledContents.length],
       }));
 
-      const { data, error } = await supabaseAdmin
-        .from('announcement_comment_replies')
-        .insert(rows)
-        .select('id, comment_id, admin_user_id, author_id, content, created_at');
+      const data = await insertInChunks(
+        'announcement_comment_replies',
+        rows,
+        500,
+        'id, comment_id, admin_user_id, author_id, content, created_at'
+      );
 
-      if (error) {
-        console.error('[ADMIN] bulk_reply_announcement_comment error:', error);
-        return res.status(400).json({ error: error.message });
-      }
-      return res.status(201).json({ ok: true, count: (data || []).length, replies: data || [] });
+      return res.status(201).json({
+        ok: true,
+        count: data.length,
+        requested: count,
+        remaining_available: availableBefore - data.length,
+        replies: data,
+      });
     }
 
     // ============================================================
