@@ -1,6 +1,6 @@
 // =====================================================
 // HANDLER AUTHENTIFICATION — src/handlers/auth.ts
-// Actions : register, resend_confirmation, login, forgot_password, me
+// Actions : register, verify_email_otp, resend_confirmation, login, forgot_password, reset_password, me
 // =====================================================
 
 import { Request, Response } from 'express'
@@ -11,11 +11,16 @@ const VALID_CATEGORIES    = ['business', 'love', 'friendship'] as const
 const VALID_LANGUAGES     = ['fr', 'en', 'es', 'pt'] as const
 const DEFAULT_LANGUAGE    = 'fr'
 const EMAIL_REGEX         = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const OTP_REGEX           = /^\d{6,10}$/
 
 // Accepte « fr », « en-US », « PT »... et retombe sur le français si la langue n'est pas gérée
 function normalizeLanguage(value: unknown): string {
   const lang = String(value ?? '').trim().toLowerCase().slice(0, 2)
   return (VALID_LANGUAGES as readonly string[]).includes(lang) ? lang : DEFAULT_LANGUAGE
+}
+
+function normalizeOtp(value: unknown): string {
+  return String(value ?? '').replace(/\s+/g, '')
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -33,6 +38,9 @@ export async function handleAuth(req: Request, res: Response): Promise<void> {
     case 'register':
       await registerUser(req, res)
       return
+    case 'verify_email_otp':
+      await verifyEmailOtp(req, res)
+      return
     case 'resend_confirmation':
       await resendConfirmationEmail(req, res)
       return
@@ -41,6 +49,9 @@ export async function handleAuth(req: Request, res: Response): Promise<void> {
       return
     case 'forgot_password':
       await forgotPassword(req, res)
+      return
+    case 'reset_password':
+      await resetPassword(req, res)
       return
     case 'me':
       await getMe(req, res)
@@ -58,9 +69,6 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   const objectiveCategory    = String(req.body?.objective_category ?? '').trim()
   const objectiveDescription = String(req.body?.objective_description ?? '').trim()
   const language             = normalizeLanguage(req.body?.language)
-  const redirectTo           = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
-    ? req.body.redirect_to.trim()
-    : undefined
 
   if (!fullName || fullName.length < 2) {
     res.status(400).json({ error: 'Le nom complet est requis (2 caractères minimum).' })
@@ -99,7 +107,6 @@ async function registerUser(req: Request, res: Response): Promise<void> {
     email,
     password,
     options: {
-      emailRedirectTo: redirectTo,
       data: {
         full_name:             fullName,
         account_type:          accountType,
@@ -134,17 +141,56 @@ async function registerUser(req: Request, res: Response): Promise<void> {
   }
 
   res.status(201).json({
-    message: 'Un email de confirmation a été envoyé à votre adresse. Cliquez sur le lien reçu puis connectez-vous.',
+    message: 'Un code de vérification a été envoyé à votre adresse email.',
     user_id: data.user?.id ?? null,
     email,
   })
 }
 
+async function verifyEmailOtp(req: Request, res: Response): Promise<void> {
+  const email = String(req.body?.email ?? '').trim().toLowerCase()
+  const token = normalizeOtp(req.body?.token ?? req.body?.code)
+
+  if (!EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'Adresse email invalide.' })
+    return
+  }
+
+  if (!OTP_REGEX.test(token)) {
+    res.status(400).json({ error: 'Veuillez saisir un code de vérification valide.' })
+    return
+  }
+
+  const supabase = createAnonClient()
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    email,
+    token,
+    type: 'signup',
+  })
+
+  if (error || !data.user) {
+    res.status(400).json({ error: 'Code invalide ou expiré. Veuillez vérifier ou demander un nouveau code.' })
+    return
+  }
+
+  const { data: profile } = await supabaseAdmin
+    .from('profiles')
+    .select('*')
+    .eq('id', data.user.id)
+    .single()
+
+  res.status(200).json({
+    message: 'Adresse email confirmée avec succès.',
+    access_token: data.session?.access_token ?? null,
+    refresh_token: data.session?.refresh_token ?? null,
+    user: data.user,
+    profile: profile ?? null,
+  })
+}
+
 async function resendConfirmationEmail(req: Request, res: Response): Promise<void> {
-  const email      = String(req.body?.email ?? '').trim().toLowerCase()
-  const redirectTo = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
-    ? req.body.redirect_to.trim()
-    : undefined
+  const email = String(req.body?.email ?? '').trim().toLowerCase()
 
   if (!EMAIL_REGEX.test(email)) {
     res.status(400).json({ error: 'Adresse email invalide.' })
@@ -156,7 +202,6 @@ async function resendConfirmationEmail(req: Request, res: Response): Promise<voi
   const { error } = await supabase.auth.resend({
     type: 'signup',
     email,
-    options: redirectTo ? { emailRedirectTo: redirectTo } : undefined,
   })
 
   if (error) {
@@ -164,7 +209,7 @@ async function resendConfirmationEmail(req: Request, res: Response): Promise<voi
     return
   }
 
-  res.status(200).json({ message: 'Un nouvel email de confirmation a été envoyé.' })
+  res.status(200).json({ message: 'Un nouveau code de vérification a été envoyé.' })
 }
 
 async function loginUser(req: Request, res: Response): Promise<void> {
@@ -184,7 +229,15 @@ async function loginUser(req: Request, res: Response): Promise<void> {
   })
 
   if (error || !data.session || !data.user) {
-    res.status(401).json({ error: 'Identifiants incorrects ou email non confirmé.' })
+    const isUnconfirmed = error?.message?.toLowerCase().includes('email not confirmed')
+    if (isUnconfirmed) {
+      res.status(403).json({
+        error: 'Votre adresse email n’est pas encore confirmée. Saisissez le code reçu par email ou demandez-en un nouveau.',
+        code: 'EMAIL_NOT_CONFIRMED',
+      })
+      return
+    }
+    res.status(401).json({ error: 'Identifiants incorrects.' })
     return
   }
 
@@ -204,10 +257,7 @@ async function loginUser(req: Request, res: Response): Promise<void> {
 }
 
 async function forgotPassword(req: Request, res: Response): Promise<void> {
-  const email      = String(req.body?.email ?? '').trim().toLowerCase()
-  const redirectTo = typeof req.body?.redirect_to === 'string' && req.body.redirect_to.trim()
-    ? req.body.redirect_to.trim()
-    : undefined
+  const email = String(req.body?.email ?? '').trim().toLowerCase()
 
   if (!EMAIL_REGEX.test(email)) {
     res.status(400).json({ error: 'Adresse email invalide.' })
@@ -216,10 +266,7 @@ async function forgotPassword(req: Request, res: Response): Promise<void> {
 
   const supabase = createAnonClient()
 
-  const { error } = await supabase.auth.resetPasswordForEmail(
-    email,
-    redirectTo ? { redirectTo } : undefined
-  )
+  const { error } = await supabase.auth.resetPasswordForEmail(email)
 
   if (error) {
     res.status(400).json({ error: error.message })
@@ -227,7 +274,55 @@ async function forgotPassword(req: Request, res: Response): Promise<void> {
   }
 
   res.status(200).json({
-    message: 'Un email de réinitialisation du mot de passe a été envoyé à votre adresse.',
+    message: 'Un code de réinitialisation a été envoyé à votre adresse email.',
+  })
+}
+
+async function resetPassword(req: Request, res: Response): Promise<void> {
+  const email       = String(req.body?.email ?? '').trim().toLowerCase()
+  const token       = normalizeOtp(req.body?.token ?? req.body?.code)
+  const newPassword = String(req.body?.new_password ?? req.body?.password ?? '')
+
+  if (!EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'Adresse email invalide.' })
+    return
+  }
+
+  if (!OTP_REGEX.test(token)) {
+    res.status(400).json({ error: 'Veuillez saisir un code de vérification valide.' })
+    return
+  }
+
+  if (newPassword.length < 6) {
+    res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 6 caractères.' })
+    return
+  }
+
+  const supabase = createAnonClient()
+
+  const { data, error } = await supabase.auth.verifyOtp({
+    email,
+    token,
+    type: 'recovery',
+  })
+
+  if (error || !data.user) {
+    res.status(400).json({ error: 'Code invalide ou expiré. Veuillez vérifier ou demander un nouveau code.' })
+    return
+  }
+
+  const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(
+    data.user.id,
+    { password: newPassword }
+  )
+
+  if (updateError) {
+    res.status(400).json({ error: updateError.message })
+    return
+  }
+
+  res.status(200).json({
+    message: 'Votre mot de passe a été réinitialisé avec succès. Vous pouvez maintenant vous connecter.',
   })
 }
 
