@@ -49,7 +49,7 @@ async function fetchAllAdminUserIds(): Promise<string[]> {
     if (!data || data.length === 0) break;
 
     for (const row of data) {
-      if (row?.id) allIds.push(row.id);
+      if (row?.id) allIds.push(String(row.id));
     }
 
     if (data.length < pageSize) break;
@@ -80,7 +80,7 @@ async function fetchExistingAdminIds(
     if (!data || data.length === 0) break;
 
     for (const row of data) {
-      if (row?.admin_user_id) existing.add(row.admin_user_id);
+      if (row?.admin_user_id) existing.add(String(row.admin_user_id));
     }
 
     if (data.length < pageSize) break;
@@ -104,9 +104,13 @@ async function resolveAdminAuthorIds(
 
   // 1. Mode Manuel (admin_ids explicites ou full_names)
   if (mode === 'manual' || (Array.isArray(body.admin_ids) && body.admin_ids.length > 0)) {
-    const manualIds = Array.isArray(body.admin_ids)
-      ? Array.from(new Set(body.admin_ids.filter((id: any) => typeof id === 'string' && id.trim())))
+    const filteredIds: string[] = Array.isArray(body.admin_ids)
+      ? body.admin_ids
+          .filter((id: any): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id: string) => id.trim())
       : [];
+
+    const manualIds: string[] = Array.from(new Set<string>(filteredIds));
 
     if (manualIds.length > 0) {
       return {
@@ -132,7 +136,7 @@ async function resolveAdminAuthorIds(
       .in('full_name', cleanNames);
 
     if (error) throw new Error(error.message);
-    const ids = (data || []).map((r: any) => r.id);
+    const ids: string[] = (data || []).map((r: any) => String(r.id));
     return {
       selectedIds: ids,
       availableBefore: ids.length,
@@ -173,16 +177,16 @@ async function resolveAdminAuthorIds(
   };
 }
 
-async function insertInChunks<T>(
+async function insertInChunks(
   table: string,
-  rows: T[],
+  rows: Record<string, any>[],
   chunkSize = 500,
   selectColumns?: string
 ): Promise<any[]> {
   const results: any[] = [];
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
-    const query = supabaseAdmin.from(table).insert(chunk);
+    const query = supabaseAdmin.from(table).insert(chunk as any);
     if (selectColumns) {
       const { data, error } = await query.select(selectColumns);
       if (error) throw new Error(error.message);
